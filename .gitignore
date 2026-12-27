@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Arduino CLI / IDE build artifacts
+build/
+*.bin
+*.elf
+*.hex
+*.axf
+*.map
+*.lst
+*.o
+*.d
+*.a
+compile_commands.json
+
+# PlatformIO (if used later)
+.pio/
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local secrets & environment variables
+.env
+.env.*
+secrets.h
+arduino_secrets.h
+*.local
