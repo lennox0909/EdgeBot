@@ -25,7 +25,8 @@ EdgeBot/
     ├── arduino_secrets.h.example           # 預設 Wi-Fi 範本（也支援直接用網頁配網存 Flash）
     ├── config_store.h                      # FlashMemory Wi-Fi 與串流設定持久化模組
     ├── mdns_responder.h                    # 輕量級 mDNS 回應器（支援 edgebot.local）
-    ├── web_server.h                        # 迷你 HTTP 伺服器（配網、串流品質、SD 卡管理／格式化）
+    ├── skeleton_tracker.h                  # 純骨架隱私模式（Channel 3 RGB -> NPU 21 點座標）
+    ├── web_server.h                        # 迷你 HTTP 伺服器（配網、串流品質、骨架畫布、SD 卡管理）
     └── edgebot_cam.ino                     # 監視器主程式（AP 配網 + STA 家用監視器）
 ```
 
@@ -119,7 +120,7 @@ arduino-cli monitor -p /dev/cu.usbserial-2120 -c baudrate=115200
     * 內建白光補光燈（Pin 13 / `PF10`）：支援 **低亮度自動補光**（透過 ISP `AE Gain` 偵測暗度，含防閃爍遲滯機制）／**恆亮**／**關閉**、4 段 PWM 亮度（25%～100%）與 3 段靈敏度，**修改立即生效免重開機**。
     * 端側 NPU 手勢辨識（`PalmDetect` + `HandLandmark`）：即時在 RTSP 畫面繪製藍色偵測區與手部骨架 OSD，並在控制台顯示狀態。
   * **串流選項與影音品質設定**（永久存 Flash，重開機自動套用）：
-    * 串流模式：**影音同步（影像＋聲音）** / **只有影像** / **只有聲音**
+    * 串流模式：**影音同步（影像＋聲音）** / **只有影像** / **只有聲音** / **只串流手掌骨架（Channel 3 端側 NPU，無真實影像，瀏覽 `http://edgebot.local/skeleton` 或 `/api/hand`）**
     * 影像畫質：**1080P 高畫質 (3M)** / **1080P 標準 (2M)** / **720P 流暢 (1.5M)** / **720P 省頻寬 (15fps/1M)** / **480P 低頻寬 (15fps/512K)**
     * 音訊品質：**16 kHz** / **8 kHz**，數位麥克風增益：**+12 dB / +24 dB / +36 dB**
     * 自訂 mDNS 網址名稱（預設 `edgebot` → `edgebot.local`）
@@ -189,7 +190,15 @@ ffprobe -v error -show_streams -rtsp_transport tcp rtsp://edgebot.local:554
 
 # 5. 量測開發板即時收音音量（3 秒取樣，確認麥克風是否有聲音）
 ffmpeg -rtsp_transport tcp -t 3 -i rtsp://edgebot.local:554 -vn -af volumedetect -f null -
+
+# 6. 測試純骨架模式的即時手部 21 點座標 JSON API（切換為「只串流手掌骨架」模式時）
+curl -s http://edgebot.local/api/hand
 ```
+
+### 純骨架隱私模式（`/skeleton` 與 `/api/hand`）
+* 切換至 **「只串流手掌骨架（Channel 3 端側 NPU，無真實影像）」** 後，開發板不會開啟 RTSP 或傳送任何真實影像，只在晶片內部透過 Channel 3（`192×192` RGB）驅動 NPU 運算 21 個手部關節座標。
+* 瀏覽器直接開啟 **`http://edgebot.local/skeleton`** 即可即時觀看手掌骨架與手勢辨識結果（握拳／比讚／比一／比耶 V／比三／比四／張開手掌），也支援鏡像切換。
+* 外部程式可輪詢 **`GET http://edgebot.local/api/hand`** 取得即時 JSON（含 `detected`、`gesture`、`cb`、`seq` 與 21 個正規化座標 `points`）。
 
 ---
 

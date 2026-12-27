@@ -7,6 +7,7 @@
 #include "MP4Recording.h"
 #include "RTSP.h"
 #include "config_store.h"
+#include "skeleton_tracker.h"
 
 extern "C" {
 #include "sys_api.h"
@@ -135,6 +136,7 @@ static String formatBytes(uint64_t bytes) {
 static String streamModeLabel(uint8_t mode) {
     if (mode == STREAM_MODE_VIDEO_ONLY) return "只有影像（純畫面）";
     if (mode == STREAM_MODE_AUDIO_ONLY) return "只有聲音（純音訊）";
+    if (mode == STREAM_MODE_SKELETON_ONLY) return "只串流手掌骨架（Channel 3 端側 NPU，無真實影像）";
     return "影音同步（影像＋聲音）";
 }
 
@@ -186,6 +188,55 @@ static void sendSelectOption(WiFiClient &client, int val, int cur, const String 
     client.print("<option value='" + String(val) + "'");
     if (val == cur) client.print(" selected");
     client.print(">" + htmlEscape(label) + "</option>");
+}
+
+static void sendSkeletonViewerPage(WiFiClient &client) {
+    client.print("HTTP/1.1 200 OK\r\n");
+    client.print("Content-Type: text/html; charset=utf-8\r\n");
+    client.print("Connection: close\r\n\r\n");
+    client.print(
+        "<!DOCTYPE html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>EdgeBot 手掌骨架即時串流</title>"
+        "<style>"
+        "body{margin:0;background:#020617;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:16px;box-sizing:border-box;}"
+        ".bar{width:100%;max-width:640px;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap;}"
+        ".pill{background:#0f172a;border:1px solid #334155;padding:6px 12px;border-radius:999px;font-size:13px;}"
+        ".btn{background:#2563eb;color:#fff;text-decoration:none;border:none;border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer;font-weight:600;}"
+        ".btn-gray{background:#475569;}"
+        "canvas{width:100%;max-width:640px;aspect-ratio:1/1;background:#0b1120;border:2px solid #1d4ed8;border-radius:16px;box-shadow:0 0 32px rgba(37,99,235,.25);}"
+        ".sub{font-size:12px;color:#94a3b8;margin-top:10px;text-align:center;}"
+        "</style></head><body>"
+        "<div class='bar'>"
+        "<a class='btn btn-gray' href='/'>← 返回控制台</a>"
+        "<span class='pill' id='gst'>連線中...</span>"
+        "<button class='btn btn-gray' id='mirBtn' onclick='mirror=!mirror'>鏡像切換</button>"
+        "</div>"
+        "<canvas id='c' width='640' height='640'></canvas>"
+        "<div class='sub'>隱私保護模式：僅內部 Channel 3 (192×192 RGB) 餵給 NPU，網路只傳輸 21 個手部關節座標，不傳輸任何真實影像。</div>"
+        "<script>"
+        "const cv=document.getElementById('c'),ctx=cv.getContext('2d'),gst=document.getElementById('gst');"
+        "let mirror=true;"
+        "const links=[[0,1],[1,2],[2,3],[3,4],[5,6],[6,7],[7,8],[9,10],[10,11],[11,12],[13,14],[14,15],[15,16],[17,18],[18,19],[19,20],[0,5],[5,9],[9,13],[13,17],[0,17],[2,5]];"
+        "function draw(d){"
+        "ctx.clearRect(0,0,640,640);"
+        "ctx.strokeStyle='#1e293b';ctx.lineWidth=1;"
+        "for(let i=80;i<640;i+=80){ctx.beginPath();ctx.moveTo(i,0);ctx.lineTo(i,640);ctx.stroke();ctx.beginPath();ctx.moveTo(0,i);ctx.lineTo(640,i);ctx.stroke();}"
+        "if(!d||!d.detected||!d.points||d.points.length<21){"
+        "gst.textContent='等待手掌進入偵測區...';return;}"
+        "gst.textContent='手勢：'+d.gesture;"
+        "const pts=d.points.map(p=>[(mirror?(1-p[0]):p[0])*640,p[1]*640]);"
+        "ctx.strokeStyle='#22c55e';ctx.lineWidth=6;ctx.lineCap='round';"
+        "for(const [a,b] of links){ctx.beginPath();ctx.moveTo(pts[a][0],pts[a][1]);ctx.lineTo(pts[b][0],pts[b][1]);ctx.stroke();}"
+        "for(let i=0;i<pts.length;i++){ctx.fillStyle=(i===0)?'#38bdf8':'#ef4444';ctx.beginPath();ctx.arc(pts[i][0],pts[i][1],7,0,Math.PI*2);ctx.fill();}"
+        "}"
+        "async function tick(){"
+        "try{const r=await fetch('/api/hand',{cache:'no-store'});if(r.ok){draw(await r.json());}}catch(e){gst.textContent='連線重試中...';}"
+        "setTimeout(tick,100);"
+        "}"
+        "tick();"
+        "</script></body></html>"
+    );
 }
 
 static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWifiScan) {
@@ -251,37 +302,49 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
     if (!isApMode) {
         client.print("<div class='kv'><b>Wi-Fi SSID</b><span>" + htmlEscape(String(deviceCfg.ssid)) + "</span></div>");
         client.print("<div class='kv'><b>控制台網址</b><span><code>http://" + htmlEscape(mdnsHost) + "</code> （IP: <code>" + String(ipStr) + "</code>）</span></div>");
-        String rtspMdns = "rtsp://" + mdnsHost + ":" + String(rtsp.getPort());
-        String rtspIp = "rtsp://" + String(ipStr) + ":" + String(rtsp.getPort());
-        client.print("<div class='kv'><b>RTSP 網址</b><span><code id='rtsp'>" + htmlEscape(rtspMdns) + "</code> <span style='color:#94a3b8;font-size:12px'>（備用：" + rtspIp + "）</span></span></div>");
-        client.print("<div class='kv'><b>目前串流設定</b><span>" + htmlEscape(streamModeLabel(deviceCfg.streamMode)));
-        if (deviceCfg.streamMode != STREAM_MODE_AUDIO_ONLY) {
-            client.print(" ｜ " + htmlEscape(videoQualityLabel(deviceCfg.videoQuality)));
-        }
-        if (deviceCfg.streamMode != STREAM_MODE_VIDEO_ONLY) {
-            client.print(" ｜ " + htmlEscape(audioQualityLabel(deviceCfg.audioQuality)));
-        }
-        client.print("</span></div>");
-        client.print("<div class='kv'><b>補光燈狀態</b><span>" + htmlEscape(ledModeLabel(deviceCfg.ledMode)) + " ｜ 目前：" + String(ledCurrentlyOn ? "開啟中" : "熄滅") + "（環境 AE Gain: " + String(currentAeGain) + "，數值越高越暗）</span></div>");
+        if (deviceCfg.streamMode == STREAM_MODE_SKELETON_ONLY) {
+            client.print("<div class='kv'><b>骨架串流網址</b><span><code>http://" + htmlEscape(mdnsHost) + "/skeleton</code> （JSON API：<code>/api/hand</code>）</span></div>");
+            client.print("<div class='kv'><b>目前串流設定</b><span>" + htmlEscape(streamModeLabel(deviceCfg.streamMode)) + "</span></div>");
+            client.print("<div class='kv'><b>補光燈狀態</b><span>" + htmlEscape(ledModeLabel(deviceCfg.ledMode)) + " ｜ 目前：" + String(ledCurrentlyOn ? "開啟中" : "熄滅") + "（環境 AE Gain: " + String(currentAeGain) + "）</span></div>");
+            client.print("<div class='row'>");
+            client.print("<a class='btn btn-green' href='/skeleton'>打開即時手掌骨架畫面</a>");
+            client.print("<a class='btn btn-gray' href='/'>重新整理狀態</a>");
+            client.print("<form method='POST' action='/reboot' style='margin:0' onsubmit=\"return confirm('確定要重新啟動 EdgeBot 嗎？');\"><button class='btn-gray' type='submit'>重新啟動</button></form>");
+            client.print("</div>");
+            client.print("<div class='hint'>隱私保護：此模式不開啟 Channel 0 主影像也不啟動 RTSP，僅在晶片內部使用 Channel 3 (192×192 RGB) 餵給 NPU 並透過瀏覽器即時繪製 21 點手掌骨架。</div>");
+        } else {
+            String rtspMdns = "rtsp://" + mdnsHost + ":" + String(rtsp.getPort());
+            String rtspIp = "rtsp://" + String(ipStr) + ":" + String(rtsp.getPort());
+            client.print("<div class='kv'><b>RTSP 網址</b><span><code id='rtsp'>" + htmlEscape(rtspMdns) + "</code> <span style='color:#94a3b8;font-size:12px'>（備用：" + rtspIp + "）</span></span></div>");
+            client.print("<div class='kv'><b>目前串流設定</b><span>" + htmlEscape(streamModeLabel(deviceCfg.streamMode)));
+            if (deviceCfg.streamMode != STREAM_MODE_AUDIO_ONLY) {
+                client.print(" ｜ " + htmlEscape(videoQualityLabel(deviceCfg.videoQuality)));
+            }
+            if (deviceCfg.streamMode != STREAM_MODE_VIDEO_ONLY) {
+                client.print(" ｜ " + htmlEscape(audioQualityLabel(deviceCfg.audioQuality)));
+            }
+            client.print("</span></div>");
+            client.print("<div class='kv'><b>補光燈狀態</b><span>" + htmlEscape(ledModeLabel(deviceCfg.ledMode)) + " ｜ 目前：" + String(ledCurrentlyOn ? "開啟中" : "熄滅") + "（環境 AE Gain: " + String(currentAeGain) + "，數值越高越暗）</span></div>");
 
-        String gestureStatus = "未啟用";
-        if (deviceCfg.streamMode == STREAM_MODE_AUDIO_ONLY) {
-            gestureStatus = "純音訊模式下停用";
-        } else if (deviceCfg.gestureEnable) {
-            gestureStatus = "已啟用（NPU 運作中；請將手掌正面伸入 RTSP 藍色框內，距離約 30~70cm）";
-        }
-        client.print("<div class='kv'><b>AI 手勢辨識</b><span>" + htmlEscape(gestureStatus) + "</span></div>");
-        client.print("<div class='kv'><b>SD 卡錄影</b><span>" + String((sdCardReady && mp4.getRecordingState()) ? "錄影中" : (sdCardReady ? "已暫停" : "未就緒（請確認 FAT32 SD 卡）")) + "</span></div>");
+            String gestureStatus = "未啟用";
+            if (deviceCfg.streamMode == STREAM_MODE_AUDIO_ONLY) {
+                gestureStatus = "純音訊模式下停用";
+            } else if (deviceCfg.gestureEnable) {
+                gestureStatus = "已啟用（NPU 運作中；請將手掌正面伸入 RTSP 藍色框內，距離約 30~70cm）";
+            }
+            client.print("<div class='kv'><b>AI 手勢辨識</b><span>" + htmlEscape(gestureStatus) + "</span></div>");
+            client.print("<div class='kv'><b>SD 卡錄影</b><span>" + String((sdCardReady && mp4.getRecordingState()) ? "錄影中" : (sdCardReady ? "已暫停" : "未就緒（請確認 FAT32 SD 卡）")) + "</span></div>");
 
-        client.print("<div class='row'>");
-        client.print("<button class='btn-gray' type='button' onclick=\"navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('rtsp').textContent);alert('已複製 RTSP 網址');\">複製 RTSP 網址</button>");
-        client.print("<a class='btn btn-gray' href='/'>重新整理狀態</a>");
-        if (sdCardReady) {
-            client.print("<form method='POST' action='/record/toggle' style='margin:0'><button class='" + String(recordingEnabled ? "btn-amber" : "btn-green") + "' type='submit'>" + String(recordingEnabled ? "暫停 SD 錄影" : "開始 SD 錄影") + "</button></form>");
+            client.print("<div class='row'>");
+            client.print("<button class='btn-gray' type='button' onclick=\"navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('rtsp').textContent);alert('已複製 RTSP 網址');\">複製 RTSP 網址</button>");
+            client.print("<a class='btn btn-gray' href='/'>重新整理狀態</a>");
+            if (sdCardReady) {
+                client.print("<form method='POST' action='/record/toggle' style='margin:0'><button class='" + String(recordingEnabled ? "btn-amber" : "btn-green") + "' type='submit'>" + String(recordingEnabled ? "暫停 SD 錄影" : "開始 SD 錄影") + "</button></form>");
+            }
+            client.print("<form method='POST' action='/reboot' style='margin:0' onsubmit=\"return confirm('確定要重新啟動 EdgeBot 嗎？');\"><button class='btn-gray' type='submit'>重新啟動</button></form>");
+            client.print("</div>");
+            client.print("<div class='hint'>IINA 播放指令：<code>/Applications/IINA.app/Contents/MacOS/iina-cli --mpv-profile=low-latency --mpv-rtsp-transport=tcp " + htmlEscape(rtspMdns) + "</code></div>");
         }
-        client.print("<form method='POST' action='/reboot' style='margin:0' onsubmit=\"return confirm('確定要重新啟動 EdgeBot 嗎？');\"><button class='btn-gray' type='submit'>重新啟動</button></form>");
-        client.print("</div>");
-        client.print("<div class='hint'>IINA 播放指令：<code>/Applications/IINA.app/Contents/MacOS/iina-cli --mpv-profile=low-latency --mpv-rtsp-transport=tcp " + htmlEscape(rtspMdns) + "</code></div>");
     } else {
         client.print("<div class='kv'><b>裝置 IP</b><span><code>" + String(ipStr) + "</code></span></div>");
         client.print("<div class='hint'>請在下方輸入家裡的 Wi-Fi 帳號與密碼並儲存，開發板會自動重開機並連上家用 Wi-Fi，之後即可直接用 <code>http://" + htmlEscape(mdnsHost) + "</code> 連線。</div>");
@@ -331,6 +394,7 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
     sendSelectOption(client, STREAM_MODE_AV, deviceCfg.streamMode, "影音同步（影像＋聲音）");
     sendSelectOption(client, STREAM_MODE_VIDEO_ONLY, deviceCfg.streamMode, "只有影像（純畫面，不收音）");
     sendSelectOption(client, STREAM_MODE_AUDIO_ONLY, deviceCfg.streamMode, "只有聲音（純音訊，省電低頻寬）");
+    sendSelectOption(client, STREAM_MODE_SKELETON_ONLY, deviceCfg.streamMode, "只串流手掌骨架（Channel 3 端側 NPU，無真實影像）");
     client.print("</select></div>");
 
     client.print("<div><label for='vqual'>影像畫質（解析度／幀率／位元率）</label><select id='vqual' name='vqual'>");
@@ -604,6 +668,16 @@ static void handleWebClient() {
         bool doScan = (getFormParam(query, "scan") == "1");
         String msg = getFormParam(query, "msg");
         sendDashboard(client, msg, doScan);
+    } else if (method == "GET" && path == "/skeleton") {
+        sendSkeletonViewerPage(client);
+    } else if (method == "GET" && path == "/api/hand") {
+        String json = buildHandSkeletonJson();
+        client.print("HTTP/1.1 200 OK\r\n");
+        client.print("Content-Type: application/json; charset=utf-8\r\n");
+        client.print("Cache-Control: no-store\r\n");
+        client.print("Content-Length: " + String(json.length()) + "\r\n");
+        client.print("Connection: close\r\n\r\n");
+        client.print(json);
     } else if (method == "GET" && path == "/download") {
         String fname = getFormParam(query, "file");
         handleDownload(client, fname);
@@ -648,7 +722,7 @@ static void handleWebClient() {
     } else if (method == "POST" && path == "/stream") {
         if (hasFormParam(body, "mode")) {
             int mode = getFormParam(body, "mode").toInt();
-            if (mode >= STREAM_MODE_AV && mode <= STREAM_MODE_AUDIO_ONLY) deviceCfg.streamMode = (uint8_t)mode;
+            if (mode >= STREAM_MODE_AV && mode <= STREAM_MODE_SKELETON_ONLY) deviceCfg.streamMode = (uint8_t)mode;
         }
         if (hasFormParam(body, "vqual")) {
             int vqual = getFormParam(body, "vqual").toInt();

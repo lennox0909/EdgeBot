@@ -10,9 +10,10 @@
 #define CONFIG_FLASH_SIZE       0x1000  // 4KB sector
 
 // 串流模式
-#define STREAM_MODE_AV          0  // 影音同步（影像＋聲音）
-#define STREAM_MODE_VIDEO_ONLY  1  // 只有影像
-#define STREAM_MODE_AUDIO_ONLY  2  // 只有聲音
+#define STREAM_MODE_AV            0  // 影音同步（影像＋聲音）
+#define STREAM_MODE_VIDEO_ONLY    1  // 只有影像
+#define STREAM_MODE_AUDIO_ONLY    2  // 只有聲音
+#define STREAM_MODE_SKELETON_ONLY 3  // 只串流手掌骨架（Channel 3 內部 192x192 RGB 餵 NPU，不傳真實畫面）
 
 // 畫質等級
 #define VIDEO_QUAL_1080P_HIGH   0  // 1920x1080 30fps 3 Mbps
@@ -133,7 +134,7 @@ static String sanitizeHostname(const String &raw) {
 }
 
 static void clampDeviceConfig(DeviceConfig &cfg) {
-    if (cfg.streamMode > STREAM_MODE_AUDIO_ONLY) cfg.streamMode = STREAM_MODE_AV;
+    if (cfg.streamMode > STREAM_MODE_SKELETON_ONLY) cfg.streamMode = STREAM_MODE_AV;
     if (cfg.videoQuality > VIDEO_QUAL_480P_ECO) cfg.videoQuality = VIDEO_QUAL_1080P_STD;
     if (cfg.audioQuality > AUDIO_QUAL_8KHZ) cfg.audioQuality = AUDIO_QUAL_16KHZ;
     if (cfg.micBoost > MIC_BOOST_36DB) cfg.micBoost = MIC_BOOST_24DB;

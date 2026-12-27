@@ -34,6 +34,7 @@ extern "C" {
 #include "arduino_secrets.h"
 #include "config_store.h"
 #include "mdns_responder.h"
+#include "skeleton_tracker.h"
 #include "web_server.h"
 
 // ================= 固定系統參數 =================
@@ -81,6 +82,7 @@ AAC aac;
 RTSP rtsp;
 MP4Recording mp4;
 NNGestureDetection gesturedetect;
+SkeletonOnlyTracker skeletonTracker;
 
 StreamIO *pAudioStreamer = NULL;
 StreamIO *pMainStreamer = NULL;
@@ -363,10 +365,19 @@ void printStatus() {
         Serial.println(".local");
         Serial.print("  IP 控制台  : http://");
         Serial.println(ip);
-        Serial.print("  RTSP 網址  : rtsp://");
-        Serial.print(deviceCfg.hostname);
-        Serial.print(".local:");
-        Serial.println(rtsp.getPort());
+        if (deviceCfg.streamMode == STREAM_MODE_SKELETON_ONLY) {
+            Serial.print("  骨架畫面   : http://");
+            Serial.print(deviceCfg.hostname);
+            Serial.println(".local/skeleton");
+            Serial.print("  座標 API   : http://");
+            Serial.print(deviceCfg.hostname);
+            Serial.println(".local/api/hand");
+        } else {
+            Serial.print("  RTSP 網址  : rtsp://");
+            Serial.print(deviceCfg.hostname);
+            Serial.print(".local:");
+            Serial.println(rtsp.getPort());
+        }
         Serial.print("  串流設定   : ");
         Serial.println(streamModeLabel(deviceCfg.streamMode));
         Serial.print("  補光燈     : ");
@@ -451,6 +462,37 @@ void startMonitorMode() {
 
     timeClient.begin();
     timeClient.forceUpdate();
+
+    // 模式 3：只串流手掌骨架（僅內部啟動攝影機餵給 NPU，不開 RTSP、不傳真實畫面）
+    if (deviceCfg.streamMode == STREAM_MODE_SKELETON_ONLY) {
+        Serial.println("[啟動] 進入「只串流手掌骨架」隱私模式（僅內部 Channel 3 192x192 RGB -> NPU）...");
+        // RTL8735B VOE 管線需同步初始化 Channel 0 才會驅動 Channel 3 RGB 輸出，但完全不接 RTSP/MP4
+        applyVideoQuality(configV, VIDEO_QUAL_480P_ECO);
+        Camera.configVideoChannel(VIDEO_CHANNEL, configV);
+        Camera.configVideoChannel(NN_CHANNEL, configNN);
+        Camera.videoInit();
+
+        skeletonTracker.configVideo(configNN);
+        skeletonTracker.begin();
+
+        pGestureStreamer = new StreamIO(1, 1);
+        pGestureStreamer->registerInput(Camera.getStream(NN_CHANNEL));
+        pGestureStreamer->setStackSize();
+        pGestureStreamer->setTaskPriority();
+        pGestureStreamer->registerOutput(skeletonTracker);
+        if (pGestureStreamer->begin() != 0) {
+            Serial.println("[錯誤] Skeleton StreamIO 啟動失敗");
+        }
+        Camera.channelBegin(VIDEO_CHANNEL);
+        Camera.channelBegin(NN_CHANNEL);
+
+        sdCardReady = fs.begin();
+        recordingEnabled = false;
+        applyLedStateNow();
+        delay(500);
+        printStatus();
+        return;
+    }
 
     bool enableVideo = (deviceCfg.streamMode != STREAM_MODE_AUDIO_ONLY);
     bool enableAudio = (deviceCfg.streamMode != STREAM_MODE_VIDEO_ONLY);
