@@ -20,10 +20,13 @@ EdgeBot/
 ├── sm35b02_wifi_test/                      # 序列埠與 2.4G/5G Wi-Fi 掃描測試程式
 │   ├── sketch.yaml                         # arduino-cli 預設 HUB-8735_ultra 設定
 │   └── sm35b02_wifi_test.ino               # 測試主程式
-└── edgebot_cam/                            # 即時監視器（RTSP 影音串流＋SD 卡循環錄影）
+└── edgebot_cam/                            # 家用監視器（RTSP 串流＋SD 循環錄影＋mDNS＋管理網頁）
     ├── sketch.yaml                         # 預設 HUB-8735_ultra 自動燒錄與 JXF37 鏡頭
-    ├── arduino_secrets.h.example           # Wi-Fi 設定範本（實際密碼請放 arduino_secrets.h）
-    └── edgebot_cam.ino                     # 監視器主程式（1080P H.264 + AAC 數位麥克風）
+    ├── arduino_secrets.h.example           # 預設 Wi-Fi 範本（也支援直接用網頁配網存 Flash）
+    ├── config_store.h                      # FlashMemory Wi-Fi 與串流設定持久化模組
+    ├── mdns_responder.h                    # 輕量級 mDNS 回應器（支援 edgebot.local）
+    ├── web_server.h                        # 迷你 HTTP 伺服器（配網、串流品質、SD 卡管理／格式化）
+    └── edgebot_cam.ino                     # 監視器主程式（AP 配網 + STA 家用監視器）
 ```
 
 ---
@@ -79,59 +82,55 @@ arduino-cli board listall | grep -i hub
 
 ---
 
-## 即時監視器與 SD 卡錄影（`edgebot_cam`）
+## 家用即時監視器與迷你網頁控制台（`edgebot_cam`）
 
-`edgebot_cam` 同時提供 **1080P 30fps H.264 + 16kHz AAC 音訊 RTSP 即時串流** 與 **MicroSD 卡連續分段循環錄影（MP4）**，並支援 NTP 台灣時間（UTC+8）檔名標記；若未插入 FAT32 SD 卡，會自動降級為純 RTSP 即時監視模式。
+`edgebot_cam` 整合了 **AP 網頁配網**、**區網迷你管理伺服器（Port 80）**、**1080P H.264 + 16kHz 數位麥克風 RTSP 即時串流** 與 **MicroSD 卡分段循環錄影（MP4）**。
 
-### 1. 設定 Wi-Fi 帳密
-
-複製範本並填入你的 Wi-Fi 名稱與密碼（`arduino_secrets.h` 已加入 `.gitignore`，不會上傳到 GitHub）：
+### 1. 燒錄韌體
 
 ```bash
-cd edgebot_cam
-cp arduino_secrets.h.example arduino_secrets.h
-```
-
-編輯 `edgebot_cam/arduino_secrets.h`：
-
-```cpp
-#define SECRET_SSID "你的Wi-Fi名稱"
-#define SECRET_PASS "你的Wi-Fi密碼"
-```
-
-### 2. 插入 FAT32 MicroSD 卡並編譯燒錄
-
-1. 將格式化為 **FAT32（MBR）** 的 MicroSD 卡插入開發板右側卡槽（AmebaPro2 的 FatFS 不支援 exFAT / APFS / NTFS）。
-2. 查詢序列埠並執行編譯與燒錄（`edgebot_cam/sketch.yaml` 已預設 `HUB-8735_ultra`、自動燒錄與 JXF37 鏡頭）：
-
-```bash
-arduino-cli board list
 cd edgebot_cam
 arduino-cli compile
 arduino-cli upload -p /dev/cu.usbserial-2120
 ```
 
-成功時會看到：
+> 預設會優先讀取儲存在內部 Flash 的 Wi-Fi 帳密；若尚未透過網頁配網，也會嘗試讀取 `edgebot_cam/arduino_secrets.h`（可從 `arduino_secrets.h.example` 複製）。若兩者皆未設定或 15 秒內連不上，會自動啟動 **AP 配網模式**。
 
-```text
-  Enter Auto Flash Mode!
-  Start Upload Flash
-    Uploading..............................upload success
-  End Upload Flash
-```
+### 2. 透過迷你網頁設定家用 Wi-Fi（AP 配網模式）
 
-### 3. 開啟序列埠監控與互動指令
+1. 用手機或電腦連上開發板熱點：
+   * **Wi-Fi 名稱**：`EdgeBot-Setup`
+   * **密碼**：`12345678`
+2. 打開瀏覽器前往 **`http://192.168.1.1`**。
+3. 點擊 **「掃描附近 Wi-Fi」**（或手動輸入 SSID 與密碼），按下 **「儲存並重啟連線」**。
+4. 開發板會將 Wi-Fi 帳密永久寫入 Flash 並自動重開機，連上你家 Wi-Fi 後即自動切換為 **家用監視器模式**。
+
+### 3. 連上家用 Wi-Fi 後的功能（家用監視器模式）
+
+開啟序列埠監控即可看到開發板取得的區網 IP（例如 `192.168.68.148`）：
 
 ```bash
 arduino-cli monitor -p /dev/cu.usbserial-2120 -c baudrate=115200
 ```
 
-* 啟動後會印出 `RTSP 網址 : rtsp://<開發板IP>:554` 與 SD 卡錄影狀態。
-* 序列埠互動指令：
-  * `s`：顯示目前 IP、RTSP 網址、SD 卡與錄影狀態
+* **管理網頁（直接輸入 `http://edgebot.local`，免查 IP）**：
+  * 查看與一鍵複製 RTSP 網址（`rtsp://edgebot.local:554`）、切換開始／暫停 SD 卡錄影。
+  * **LED 補光燈與 AI 手勢辨識**：
+    * 內建白光補光燈（Pin 13 / `PF10`）：支援 **低亮度自動補光**（透過 ISP `AE Gain` 偵測暗度，含防閃爍遲滯機制）／**恆亮**／**關閉**、4 段 PWM 亮度（25%～100%）與 3 段靈敏度，**修改立即生效免重開機**。
+    * 端側 NPU 手勢辨識（`PalmDetect` + `HandLandmark`）：即時在 RTSP 畫面繪製藍色偵測區與手部骨架 OSD，並在控制台顯示狀態。
+  * **串流選項與影音品質設定**（永久存 Flash，重開機自動套用）：
+    * 串流模式：**影音同步（影像＋聲音）** / **只有影像** / **只有聲音**
+    * 影像畫質：**1080P 高畫質 (3M)** / **1080P 標準 (2M)** / **720P 流暢 (1.5M)** / **720P 省頻寬 (15fps/1M)** / **480P 低頻寬 (15fps/512K)**
+    * 音訊品質：**16 kHz** / **8 kHz**，數位麥克風增益：**+12 dB / +24 dB / +36 dB**
+    * 自訂 mDNS 網址名稱（預設 `edgebot` → `edgebot.local`）
+  * **更換 Wi-Fi**：隨時掃描或輸入新的 Wi-Fi 帳密，或一鍵清除設定回到 AP 配網模式。
+  * **MicroSD 卡管理**：檢視已用／剩餘容量、列出所有 `.mp4` 錄影檔、**一鍵下載**或**刪除**檔案。
+  * **一鍵格式化記憶卡（FAT32）**：自動停止錄影、透過 FatFS `f_mkfs` 將 SD 卡格式化為 FAT32，完成後自動重啟並開始錄影。
+* **序列埠互動指令**：
+  * `s`：顯示目前模式、管理網頁網址、RTSP 網址、SD 卡與錄影狀態
   * `r`：手動開始／停止 SD 卡錄影
-  * `l`：列出 SD 卡根目錄的錄影檔案
-* 離開監控請按 `Ctrl + C`。
+  * `l`：列出 SD 卡根目錄檔案
+  * `w`：清除已儲存 Wi-Fi 並重啟回到 `EdgeBot-Setup` 配網模式
 
 ### 4. 在 macOS 播放即時畫面與聲音
 
@@ -140,14 +139,57 @@ arduino-cli monitor -p /dev/cu.usbserial-2120 -c baudrate=115200
   /Applications/IINA.app/Contents/MacOS/iina-cli \
     --mpv-profile=low-latency \
     --mpv-rtsp-transport=tcp \
-    rtsp://<開發板IP>:554
+    rtsp://edgebot.local:554
   ```
 * **方式 B：在 IINA 視窗直接開啟**
   1. 打開 **IINA → 設定（`⌘ + ,`）→ 進階** → 勾選 **啟用進階設定**。
   2. 在「額外的 mpv 選項」新增：名稱 `rtsp-transport`、值 `tcp`，並重開 IINA。
-  3. 按 `⌘ + Shift + O` 輸入 `rtsp://<開發板IP>:554/`。
+  3. 按 `⌘ + Shift + O` 輸入 `rtsp://edgebot.local:554/`。
 * **方式 C：使用 VLC（免設定）**
-  * 打開 **VLC** → 按 **`⌘ + N`** → 貼上 `rtsp://<開發板IP>:554` → 開啟。
+  * 打開 **VLC** → 按 **`⌘ + N`** → 貼上 `rtsp://edgebot.local:554` → 開啟。
+
+---
+
+## 常用終端機指令速查表（macOS）
+
+### 開發板編譯、燒錄與除錯
+
+```bash
+# 1. 查看已接上的 USB 序列埠名稱（例如 /dev/cu.usbserial-2120）
+arduino-cli board list
+
+# 2. 編譯 edgebot_cam 韌體
+cd /Users/leno/Desktop/IT專案/EdgeBot/edgebot_cam
+arduino-cli compile
+
+# 3. 燒錄韌體（燒錄前請先按 Ctrl + C 關閉序列埠監控）
+arduino-cli upload -p /dev/cu.usbserial-2120
+
+# 4. 開啟序列埠監控（按一下板子 Reset 可重看完整開機日誌；按 Ctrl + C 離開）
+arduino-cli monitor -p /dev/cu.usbserial-2120 -c baudrate=115200
+```
+
+### 即時串流播放與網路／影音診斷
+
+```bash
+# 1. 用 IINA 低延遲播放 RTSP 串流（TCP 模式）
+/Applications/IINA.app/Contents/MacOS/iina-cli \
+  --mpv-profile=low-latency \
+  --mpv-rtsp-transport=tcp \
+  rtsp://edgebot.local:554
+
+# 2. 測試 mDNS（edgebot.local）是否能正常解析與連線
+ping -c 3 edgebot.local
+
+# 3. 測試迷你管理網頁伺服器（Port 80）回應
+curl -I http://edgebot.local/
+
+# 4. 檢查 RTSP 影像與音訊串流格式（需安裝 ffmpeg）
+ffprobe -v error -show_streams -rtsp_transport tcp rtsp://edgebot.local:554
+
+# 5. 量測開發板即時收音音量（3 秒取樣，確認麥克風是否有聲音）
+ffmpeg -rtsp_transport tcp -t 3 -i rtsp://edgebot.local:554 -vn -af volumedetect -f null -
+```
 
 ---
 
@@ -184,3 +226,7 @@ arduino-cli monitor -p /dev/cu.usbserial-2120 -c baudrate=115200
 ### 4. IINA 視窗顯示「無法打開檔案或媒體串流」
 * **原因**：IINA 預設以 RTSP UDP 連線或 URL 少了結尾 `/`。
 * **解法**：改用上方 `iina-cli --mpv-rtsp-transport=tcp` 指令，或在 IINA 進階設定加入 `rtsp-transport = tcp`，或直接用 VLC 開啟。
+
+### 5. 手勢辨識只出現藍色框沒有骨架（序列埠印出 `error: vipnn not applied`）
+* **原因**：AmebaPro2 的前置編譯工具（`prebuild_tool`）會以**單行**方式掃描 `.ino` 裡的 `modelSelect(...)` 來決定要打包哪些 `.nb` 模型；若將 `modelSelect(...)` 拆成多行換行，NPU 模型不會被打包進韌體。
+* **解法**：確保 `gesturedetect.modelSelect(GESTURE_DETECTION, ...)` 寫在同一行（打包成功時韌體大小約 10 MB / 60% Flash），並將畫質設為 **1080P**、手掌正面朝鏡頭放進藍色框內。
