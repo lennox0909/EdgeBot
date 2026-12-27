@@ -5,6 +5,8 @@
 #include <WiFi.h>
 
 extern "C" {
+#include "FreeRTOS.h"
+#include "task.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 }
@@ -34,7 +36,7 @@ extern "C" {
 
 class SimpleMDNSResponder {
 public:
-    SimpleMDNSResponder() : _sock(-1), _lastAnnounceMs(0) {}
+    SimpleMDNSResponder() : _sock(-1), _lastAnnounceMs(0), _taskHandle(NULL), _running(false) {}
 
     bool begin(const String &hostname, IPAddress ip) {
         end();
@@ -84,13 +86,22 @@ public:
         sendAnnouncement();
         _lastAnnounceMs = millis();
 
-        Serial.print("[mDNS] 已啟動：http://");
+        // 啟動獨立 FreeRTOS 背景 Task，避免被 HTTP 伺服器阻塞
+        _running = true;
+        xTaskCreate(mdnsTaskEntry, "edgebot_mdns", 1024, this, tskIDLE_PRIORITY + 1, &_taskHandle);
+
+        Serial.print("[mDNS] 已於背景 Task 啟動：http://");
         Serial.print(_host);
         Serial.println(".local");
         return true;
     }
 
     void end() {
+        _running = false;
+        if (_taskHandle != NULL) {
+            vTaskDelete(_taskHandle);
+            _taskHandle = NULL;
+        }
         if (_sock >= 0) {
             lwip_close(_sock);
             _sock = -1;
@@ -100,9 +111,9 @@ public:
     void handle() {
         if (_sock < 0) return;
 
-        // 每 60 秒定期廣播一次
+        // 每 30 秒定期廣播一次，維持 macOS Bonjour 快取
         unsigned long now = millis();
-        if (now - _lastAnnounceMs >= 60000) {
+        if (now - _lastAnnounceMs >= 30000) {
             _lastAnnounceMs = now;
             sendAnnouncement();
         }
@@ -144,6 +155,17 @@ private:
     String _host;
     IPAddress _ip;
     unsigned long _lastAnnounceMs;
+    TaskHandle_t _taskHandle;
+    volatile bool _running;
+
+    static void mdnsTaskEntry(void *param) {
+        SimpleMDNSResponder *self = (SimpleMDNSResponder *)param;
+        while (self->_running) {
+            self->handle();
+            vTaskDelay(20 / portTICK_PERIOD_MS);
+        }
+        vTaskDelete(NULL);
+    }
 
     bool parseDnsName(const uint8_t *buf, int len, int &offset, String &outName) {
         outName = "";

@@ -231,8 +231,9 @@ static void sendSkeletonViewerPage(WiFiClient &client) {
         "for(let i=0;i<pts.length;i++){ctx.fillStyle=(i===0)?'#38bdf8':'#ef4444';ctx.beginPath();ctx.arc(pts[i][0],pts[i][1],7,0,Math.PI*2);ctx.fill();}"
         "}"
         "async function tick(){"
-        "try{const r=await fetch('/api/hand',{cache:'no-store'});if(r.ok){draw(await r.json());}}catch(e){gst.textContent='連線重試中...';}"
-        "setTimeout(tick,100);"
+        "const ac=new AbortController();const t=setTimeout(()=>ac.abort(),1500);"
+        "try{const r=await fetch('/api/hand',{cache:'no-store',signal:ac.signal});if(r.ok){draw(await r.json());}}catch(e){gst.textContent='連線重試中...';}"
+        "finally{clearTimeout(t);setTimeout(tick,180);}"
         "}"
         "tick();"
         "</script></body></html>"
@@ -569,9 +570,9 @@ static void handleWebClient() {
         return;
     }
 
-    // 切回阻塞模式搭配短逾時，避免 AmebaPro2 的 available() 在 EAGAIN 時誤關 socket
+    // 切回阻塞模式搭配短逾時，避免 AmebaPro2 的 available() 在 EAGAIN 時誤關 socket，且快速釋放瀏覽器空白預連線
     client.setBlockingMode();
-    client.setRecvTimeout(400);
+    client.setRecvTimeout(150);
 
     // 一次讀取整個 HTTP 請求（Header + Body），最多 3072 bytes
     char rawBuf[3073];
@@ -580,7 +581,7 @@ static void handleWebClient() {
     int contentLength = 0;
     unsigned long startMs = millis();
 
-    while (totalRead < 3072 && (millis() - startMs < 2000)) {
+    while (totalRead < 3072 && (millis() - startMs < 500)) {
         int n = client.read((uint8_t *)(rawBuf + totalRead), 3072 - totalRead);
         if (n > 0) {
             totalRead += n;
@@ -590,7 +591,6 @@ static void handleWebClient() {
                 char *pEnd = strstr(rawBuf, "\r\n\r\n");
                 if (pEnd != NULL) {
                     headerEnd = (int)(pEnd - rawBuf) + 4;
-                    // 解析 Content-Length（不區分大小寫）
                     String hdrs = String(rawBuf).substring(0, headerEnd);
                     String lowerHdrs = hdrs;
                     lowerHdrs.toLowerCase();
@@ -612,6 +612,10 @@ static void handleWebClient() {
                 }
             }
         } else {
+            // 瀏覽器空白預連線（150ms 內沒送出任何資料）直接結束，避免卡住 Port 80
+            if (totalRead == 0) {
+                break;
+            }
             if (headerEnd >= 0 && (totalRead - headerEnd) >= contentLength) {
                 break;
             }
@@ -857,7 +861,6 @@ static void handleWebClient() {
         sendRedirect(client, "/");
     }
 
-    delay(10);
     client.stop();
 }
 

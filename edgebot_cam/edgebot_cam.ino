@@ -670,8 +670,7 @@ void setup() {
 }
 
 void loop() {
-    // 處理 mDNS 查詢與迷你網頁伺服器連線
-    mdns.handle();
+    // 處理迷你網頁伺服器連線（mDNS 已獨立於 FreeRTOS 背景 Task 運行）
     handleWebClient();
 
     // 處理序列埠互動指令
