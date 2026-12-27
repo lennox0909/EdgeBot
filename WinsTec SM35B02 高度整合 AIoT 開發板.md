@@ -1,4 +1,7 @@
-# 🧠 WinsTec SM35B02 高度整合 AIoT 開發板／模組介紹
+# 🧠 HUB 8735 ultra（WinsTec SM35B02）高度整合 AIoT 開發板／模組介紹
+
+> **實測確認更新**：此開發板完整型號為 **HUB 8735 ultra**（核心採用台灣 **Winstec Corporation SM35B02 / Realtek RTL8735B AmebaPro2** 模組），板載 **USB Type-C（內建自動燒錄 IC）**、**數位 PDM 麥克風（DMIC）**、**白光補光 LED** 與 **MicroSD 卡槽**。
+> 開發時請務必使用官方專屬套件 **`ideasHatch:AmebaPro2`**（板型：`ideasHatch:AmebaPro2:Ameba_HUB-8735_ultra`），完整安裝與操作步驟請見 [README.md](./README.md)。
 
 您照片中的開發板核心搭載的是台灣廠商 **Winstec Corporation** 推出的 **WinsTec SM35B02** 高度整合 AIoT 模組（Made in Taiwan，FCC ID：`2AOAOSM35B02`，NCC 認證字號：`CCAL23Y11150T...`）。從其型號命名（`35B`）與硬體規格（500MHz ARM 處理器、NPU、MIPI 相機介面、H.264/H.265 編碼、雙頻 Wi-Fi + BLE 5.1）來看，該模組屬於 **Realtek RTL8735B（AmebaPro2）** 生態系架構，並焊接在具備雙排排針、MicroSD 卡槽與外接天線接口的載板上，專為低功耗邊緣 AI 影像辨識與物聯網應用設計。
 

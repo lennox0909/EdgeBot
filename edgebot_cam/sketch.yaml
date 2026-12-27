@@ -1,0 +1,3 @@
+default_fqbn: ideasHatch:AmebaPro2:Ameba_HUB-8735_ultra:01_AutoUploadMode=Enable,04_CameraOption=f37
+default_port_config:
+  baudrate: "115200"
