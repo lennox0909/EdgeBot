@@ -6,9 +6,10 @@
 > 1. 本開發板為 **HUB 8735 ultra**（核心晶片為 **Realtek RTL8735B / AmebaPro2**，並非 ESP32），具備 500 MHz ARMv8-M、NPU、MIPI CSI（JXF37 鏡頭）、H.264/H.265 硬體編碼、**內建數位 PDM 麥克風（DMIC）**、白光補光 LED、USB Type-C 內建自動燒錄 IC、MicroSD 卡槽，以及 2.4GHz / 5GHz 雙頻 Wi-Fi + BLE 5.1。
 > 2. **務必安裝 HUB 8735 專屬的 `ideasHatch:AmebaPro2` Arduino 核心**，**不要**使用 ESP32 工具鏈，也**不要**只用通用的 `realtek:AmebaPro2:Ameba_AMB82-MINI`（因 HUB 8735 ultra 的數位麥克風 `DMIC_CLK_PIN` 腳位與 AMB82-MINI 不同，使用通用板型會導致收音全部為靜音）。
 >
-> HUB 8735 ultra 官方工具包 [GitHub](https://github.com/ideashatch/HUB-8735)
-> 
-> 詳細硬體規格請參閱 [WinsTec SM35B02 高度整合 AIoT 開發板.md](./WinsTec%20SM35B02%20高度整合%20AIoT%20開發板.md)。
+
+- HUB 8735 ultra 官方工具包 [GitHub](https://github.com/ideashatch/HUB-8735)
+- HUB 8735 Ultra 全方位開發指南-基礎篇 [文章](https://www.nmking.io/index.php/2026/02/05/2800/)
+- 硬體規格請參閱 [WinsTec SM35B02 高度整合 AIoT 開發板.md](./WinsTec%20SM35B02%20高度整合%20AIoT%20開發板.md)。
 
 ---
 
