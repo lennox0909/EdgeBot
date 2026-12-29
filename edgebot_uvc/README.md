@@ -157,9 +157,14 @@ SDK 原本的 `cameraReSetParams()` 只更新編碼格式與 FPS、未更新寬�
 | `63` | XOR 校驗碼（bytes `0..62`） |
 
 ### 電腦端測試工具（macOS / `libusb`）
-```bash
-python3 edgebot_uvc/tools/read_otg_skeleton.py --hz 15
-```
+1. **文字監控**：
+   ```bash
+   python3 edgebot_uvc/tools/read_otg_skeleton.py --hz 15
+   ```
+2. **即時可視化視窗**（零額外 `pip` 套件，自動開啟瀏覽器 `http://127.0.0.1:8765`，支援水平鏡像、關節編號 `0–20`、手掌邊界框、延遲與 21 點座標清單，斷線自動重連）：
+   ```bash
+   python3 edgebot_uvc/tools/skeleton_viewer.py --hz 25
+   ```
 
 ### 畫面 OSD 手掌框與骨架疊加提醒
 - 韌體以 `OSDLAYER0` 繪製綠色手掌框、青色 22 條骨架連線與黃色英文手勢標籤（如 `OPEN PALM`、`FOUR`、`PEACE (V)`、`FIST`、`THUMBS UP`），以 `OSDLAYER1` 繪製紅色 21 個關節點，並於手掌離開畫面 `900 ms` 後自動清除。
