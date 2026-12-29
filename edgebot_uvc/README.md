@@ -10,6 +10,7 @@
 - [x] **Windows**：已實測可正常顯示畫面
 - [x] **macOS（AVFoundation / Photo Booth / QuickTime）**：已實測可正常顯示畫面，並支援 **720p（預設）/ 1080p / 480p** 動態切換（24 / 15 / 10 fps）
 - [x] **NPU 手掌與 21 點手部骨架偵測**：已整合 Channel 3 RGB `192×192` → `PalmDetection` → `HandLandmark`（[skeleton_tracker.h](./skeleton_tracker.h)）
+- [x] **1080p OSD 即時骨架疊加**：已透過 `VideoStreamOverlay`（`OSDLAYER0` / `OSDLAYER1`）在視訊畫面上繪製手掌邊界框、22 條骨架連線、21 個關節點與手勢文字，Photo Booth / VLC / QuickTime 皆可直接觀看（隨主機切換 1080p / 720p / 480p 自動縮放）
 - [x] **單條 OTG 線傳輸 21 點座標（可行性驗證通過）**：透過 **UVC Extension Unit（Unit ID 3, `CS 0x0A`, `GET_CUR`）** 在不中斷視訊串流的情況下即時讀取 64-byte 骨架封包（延遲約 `1.0 ms`）
 
 ## 硬體接線提醒
@@ -159,6 +160,10 @@ SDK 原本的 `cameraReSetParams()` 只更新編碼格式與 FPS、未更新寬�
 ```bash
 python3 edgebot_uvc/tools/read_otg_skeleton.py --hz 15
 ```
+
+### 畫面 OSD 手掌框與骨架疊加提醒
+- 韌體以 `OSDLAYER0` 繪製綠色手掌框、青色 22 條骨架連線與黃色英文手勢標籤（如 `OPEN PALM`、`FOUR`、`PEACE (V)`、`FIST`、`THUMBS UP`），以 `OSDLAYER1` 繪製紅色 21 個關節點，並於手掌離開畫面 `900 ms` 後自動清除。
+- **Photo Booth 預覽鏡像提醒**：Photo Booth 預設會水平翻轉預覽畫面，因此畫面中的英文手勢標籤在預覽時會呈水平鏡像（如 `ЯUOF`）；改用 **VLC / QuickTime Player / OBS** 或遠端會議接收端觀看時皆為正向文字，韌體本身無需翻轉。
 
 ### 實測結果
 - **單獨讀取延遲**：`0.9 – 1.3 ms`（64 bytes，Magic 與 XOR 校驗碼 100% 通過）

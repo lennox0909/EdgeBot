@@ -28,6 +28,7 @@
 #include "UVCD.h"
 #include "UVCD_pram.h"
 #include "NNGestureDetection.h"
+#include "VideoStreamOverlay.h"
 
 extern "C" {
 #include "isp_ctrl_api.h"
@@ -70,6 +71,93 @@ CameraLED cameraLed;
 
 static void onUvcExtGetHandSkeleton(unsigned char *buf, unsigned short len) {
     packHandSkeletonPacket((uint8_t *)buf, (uint16_t)len);
+}
+
+static const uint8_t HAND_BONE_LINKS[22][2] = {
+    {0, 1}, {1, 2}, {2, 3}, {3, 4},
+    {5, 6}, {6, 7}, {7, 8},
+    {9, 10}, {10, 11}, {11, 12},
+    {13, 14}, {14, 15}, {15, 16},
+    {17, 18}, {18, 19}, {19, 20},
+    {0, 5}, {5, 9}, {9, 13}, {13, 17}, {0, 17}, {2, 5}
+};
+
+static const char *getGestureAsciiLabel(uint8_t gid) {
+    switch (gid) {
+        case GESTURE_FIST:      return "FIST";
+        case GESTURE_THUMBS_UP: return "THUMBS UP";
+        case GESTURE_ONE:       return "ONE";
+        case GESTURE_PEACE:     return "PEACE (V)";
+        case GESTURE_THREE:     return "THREE";
+        case GESTURE_FOUR:      return "FOUR";
+        case GESTURE_OPEN_PALM: return "OPEN PALM";
+        case GESTURE_HAND:      return "HAND";
+        default:                return "";
+    }
+}
+
+static int clampInt(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void renderHandSkeletonOsd(int osdW, int osdH, bool active) {
+    OSD.createBitmap(STREAM_CHANNEL, OSDLAYER0);
+    OSD.createBitmap(STREAM_CHANNEL, OSDLAYER1);
+
+    if (active) {
+        int side = (osdW < osdH) ? osdW : osdH;
+        int offX = (osdW - side) / 2;
+        int offY = (osdH - side) / 2;
+        int px[21];
+        int py[21];
+        int minX = osdW, minY = osdH, maxX = 0, maxY = 0;
+
+        for (int i = 0; i < 21; i++) {
+            px[i] = clampInt((int)lroundf(g_handState.x[i] * side) + offX, 0, osdW - 1);
+            py[i] = clampInt((int)lroundf(g_handState.y[i] * side) + offY, 0, osdH - 1);
+            if (px[i] < minX) minX = px[i];
+            if (py[i] < minY) minY = py[i];
+            if (px[i] > maxX) maxX = px[i];
+            if (py[i] > maxY) maxY = py[i];
+        }
+
+        // 手掌/手部邊界框（含適度外擴）
+        int pad = (side >= 1000) ? 24 : 16;
+        minX = clampInt(minX - pad, 0, osdW - 1);
+        minY = clampInt(minY - pad, 0, osdH - 1);
+        maxX = clampInt(maxX + pad, 0, osdW - 1);
+        maxY = clampInt(maxY + pad, 0, osdH - 1);
+        int boxW = (side >= 1000) ? 4 : 3;
+        int linkW = (side >= 1000) ? 5 : 3;
+        int dotW = (side >= 1000) ? 12 : 8;
+
+        OSD.drawRect(STREAM_CHANNEL, minX, minY, maxX, maxY, boxW, OSD_COLOR_GREEN, OSDLAYER0);
+
+        const char *label = getGestureAsciiLabel(g_handState.gestureId);
+        if (label[0] != '\0') {
+            int textH = OSD.getTextHeight(STREAM_CHANNEL);
+            int ty = (minY > textH + 4) ? (minY - textH - 4) : (maxY + 4);
+            ty = clampInt(ty, 0, osdH - textH - 1);
+            OSD.drawText(STREAM_CHANNEL, minX, ty, label, OSD_COLOR_YELLOW, OSDLAYER0);
+        }
+
+        // 22 條手部骨架連線
+        for (int i = 0; i < 22; i++) {
+            uint8_t a = HAND_BONE_LINKS[i][0];
+            uint8_t b = HAND_BONE_LINKS[i][1];
+            OSD.drawLine(STREAM_CHANNEL, px[a], py[a], px[b], py[b], linkW, OSD_COLOR_CYAN, OSDLAYER0);
+        }
+
+        // 21 個關鍵關節點
+        for (int i = 0; i < 21; i++) {
+            OSD.drawPoint(STREAM_CHANNEL, px[i], py[i], dotW, OSD_COLOR_RED, OSDLAYER1);
+        }
+    }
+
+    OSD.update(STREAM_CHANNEL, OSDLAYER0);
+    OSD.update(STREAM_CHANNEL, OSDLAYER1);
 }
 
 static volatile uint8_t ledMode = LED_MODE_AUTO;
@@ -225,11 +313,15 @@ static void handleSerialCommand(char cmd) {
     }
 }
 
-// 由於 usb_uvcd.begin() 會阻塞於無窮迴圈，將補光燈與序列埠控制放在背景任務
+// 由於 usb_uvcd.begin() 會阻塞於無窮迴圈，將補光燈、OSD 骨架繪製與序列埠控制放在背景任務
 static void controlTask(void *pvParameters) {
     (void)pvParameters;
     unsigned long lastCheckMs = 0;
     int lastFmt = -1, lastW = -1, lastH = -1, lastFps = -1, lastState = -1;
+    uint32_t lastOsdSeq = 0;
+    bool lastOsdActive = false;
+    int osdW = MAX_W;
+    int osdH = MAX_H;
 
     for (;;) {
         while (Serial.available() > 0) {
@@ -242,11 +334,20 @@ static void controlTask(void *pvParameters) {
              uvc_format_ptr->height != lastH ||
              uvc_format_ptr->fps != lastFps ||
              uvc_format_ptr->state != lastState)) {
+            bool resChanged = (uvc_format_ptr->width != lastW || uvc_format_ptr->height != lastH);
             lastFmt = uvc_format_ptr->format;
             lastW = uvc_format_ptr->width;
             lastH = uvc_format_ptr->height;
             lastFps = uvc_format_ptr->fps;
             lastState = uvc_format_ptr->state;
+            if (lastW > 0 && lastH > 0) {
+                osdW = lastW;
+                osdH = lastH;
+                if (resChanged) {
+                    rts_osd_set_frame_size(STREAM_CHANNEL, osdW, osdH);
+                    lastOsdActive = false;
+                }
+            }
             Serial.print("[UVC] 主機狀態變更 -> ");
             Serial.print(getUvcFormatName(lastFmt));
             Serial.print(" ");
@@ -260,6 +361,16 @@ static void controlTask(void *pvParameters) {
         }
 
         unsigned long now = millis();
+        bool handActive = g_handState.hasData && ((now - g_handState.updatedMs) < 900);
+        if (handActive && g_handState.frameSeq != lastOsdSeq) {
+            lastOsdSeq = g_handState.frameSeq;
+            lastOsdActive = true;
+            renderHandSkeletonOsd(osdW, osdH, true);
+        } else if (!handActive && lastOsdActive) {
+            lastOsdActive = false;
+            renderHandSkeletonOsd(osdW, osdH, false);
+        }
+
         if (now - lastCheckMs >= 500) {
             lastCheckMs = now;
             int aeGain = 0;
@@ -276,7 +387,7 @@ static void controlTask(void *pvParameters) {
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -341,8 +452,13 @@ void setup() {
     camera_uvcd.channelBegin(STREAM_CHANNEL);
     camera_uvcd.channelBegin(NN_CHANNEL);
 
-    // 啟動背景控制任務（自動補光 + 序列埠指令）
-    xTaskCreate(controlTask, "uvc_ctrl", 1024, NULL, tskIDLE_PRIORITY + 1, NULL);
+    // 啟動 OSD 圖層（在 UVC 視訊畫面上繪製手掌邊界框、21 點骨架與手勢文字）
+    OSD.configVideo(STREAM_CHANNEL, stream_config);
+    OSD.configTextSize(STREAM_CHANNEL, 24, 48);
+    OSD.begin();
+
+    // 啟動背景控制任務（自動補光 + OSD 骨架繪製 + 序列埠指令）
+    xTaskCreate(controlTask, "uvc_ctrl", 2048, NULL, tskIDLE_PRIORITY + 1, NULL);
 
     printStatus();
     Serial.println("[資訊] USB UVC 啟動中，等待主機連接...");
