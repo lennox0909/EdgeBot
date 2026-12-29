@@ -1,0 +1,300 @@
+/*
+ * EdgeBot UVC - HUB 8735 ultra (WinsTec SM35B02 / Realtek RTL8735B)
+ * Type-C 有線 USB 網路攝影機（UVC Webcam），適用於 Zoom / Teams / Google Meet / OBS
+ *
+ * 硬體接線提醒（HUB 8735 ultra 具有兩個 Type-C 連接埠）：
+ *   1. USB / Debug 埠（CH340）：用於燒錄韌體與序列埠監控（115200 baud）
+ *   2. OTG 埠：接上電腦後會被識別為標準免驅動 USB 攝影機（EdgeBot Webcam）
+ *
+ * 內建功能：
+ *   - 標準 UVC 視訊輸出（最高 1080P，隨插即用）
+ *   - 內建白光補光 LED（Pin 13 / PF10），支援低亮度自動補光與手動開關
+ *   - 序列埠指令（透過 Debug 埠）：
+ *       s : 顯示目前狀態（補光燈模式、亮度、AE Gain）
+ *       a : 補光燈切換為「自動（低亮度補光）」
+ *       o : 補光燈切換為「恆亮」
+ *       f : 補光燈切換為「關閉」
+ *       + : 提高補光燈亮度（25% / 50% / 75% / 100%）
+ *       - : 降低補光燈亮度
+ *
+ * 注意：Arduino UVCD 函式庫僅提供 USB 視訊（UVC），不包含 USB 麥克風（UAC）。
+ *       遠端會議時請將「攝影機」選為 EdgeBot Webcam，「麥克風」選用電腦或耳機麥克風。
+ */
+
+#include <CameraLED.h>
+
+#include "StreamIO.h"
+#include "VideoStream.h"
+#include "UVCD.h"
+
+extern "C" {
+#include "isp_ctrl_api.h"
+#include "FreeRTOS.h"
+#include "task.h"
+}
+
+// ================= 系統參數 =================
+#define STREAM_CHANNEL        0
+#define CAMERA_LED_PIN        13          // HUB 8735 ultra 內建白光補光燈 (PF10)
+#define UVC_DEVICE_NAME       "EdgeBot Webcam"
+
+// 自動補光遲滯門檻（AE Gain 越高代表環境越暗）
+#define AE_GAIN_ON_THRESHOLD  1500
+#define AE_GAIN_OFF_THRESHOLD 900
+#define LED_MIN_HOLD_MS       3000        // 亮燈後至少維持 3 秒避免閃爍
+// ============================================
+
+enum LedMode {
+    LED_MODE_AUTO = 0,
+    LED_MODE_ON   = 1,
+    LED_MODE_OFF  = 2
+};
+
+VideoSetting stream_config(USB_UVCD_STREAM_PRESET);
+Video camera_uvcd;
+UVCD usb_uvcd(UVC_DEVICE_NAME);
+StreamIO videoStreamer(1, 1);
+CameraLED cameraLed;
+
+static volatile uint8_t ledMode = LED_MODE_AUTO;
+static volatile uint8_t ledBrightness = 1; // 0:25%, 1:50%, 2:75%, 3:100%
+static volatile bool ledCurrentlyOn = false;
+static volatile int currentAeGain = 0;
+static unsigned long ledTurnedOnMs = 0;
+
+static int getLedPwmUs(uint8_t level) {
+    switch (level) {
+        case 0:  return 400;   // 25%
+        case 1:  return 800;   // 50%
+        case 2:  return 1200;  // 75%
+        case 3:  return 1600;  // 100%
+        default: return 800;
+    }
+}
+
+static const char *getLedModeName(uint8_t mode) {
+    switch (mode) {
+        case LED_MODE_AUTO: return "AUTO (低亮度自動補光)";
+        case LED_MODE_ON:   return "ON (恆亮)";
+        case LED_MODE_OFF:  return "OFF (關閉)";
+        default:            return "UNKNOWN";
+    }
+}
+
+static void setLedOutput(bool on) {
+    if (on == ledCurrentlyOn) {
+        return;
+    }
+    ledCurrentlyOn = on;
+    if (on) {
+        cameraLed.writeMicroseconds(getLedPwmUs(ledBrightness));
+        ledTurnedOnMs = millis();
+    } else {
+        cameraLed.writeMicroseconds(0);
+    }
+}
+
+static void applyLedNow() {
+    if (ledMode == LED_MODE_ON) {
+        ledCurrentlyOn = false; // 強制更新 PWM 亮度
+        setLedOutput(true);
+    } else if (ledMode == LED_MODE_OFF) {
+        setLedOutput(false);
+    } else if (ledCurrentlyOn) {
+        cameraLed.writeMicroseconds(getLedPwmUs(ledBrightness));
+    }
+}
+
+extern struct uvc_format *uvc_format_ptr;
+
+static const char *getUvcFormatName(int fmt) {
+    switch (fmt) {
+        case FORMAT_TYPE_YUY2:  return "YUY2/NV16";
+        case FORMAT_TYPE_NV12:  return "NV12";
+        case FORMAT_TYPE_MJPEG: return "MJPEG";
+        case FORMAT_TYPE_H264:  return "H264";
+        case FORMAT_TYPE_H265:  return "H265";
+        default:                return "UNKNOWN";
+    }
+}
+
+static void printStatus() {
+    Serial.println();
+    Serial.println("===== EdgeBot UVC Webcam 狀態 =====");
+    Serial.print("裝置名稱   : ");
+    Serial.println(UVC_DEVICE_NAME);
+    if (uvc_format_ptr != NULL) {
+        Serial.print("UVC 格式   : ");
+        Serial.print(getUvcFormatName(uvc_format_ptr->format));
+        Serial.print(" ");
+        Serial.print(uvc_format_ptr->width);
+        Serial.print("x");
+        Serial.print(uvc_format_ptr->height);
+        Serial.print("@");
+        Serial.print(uvc_format_ptr->fps);
+        Serial.print("fps (state=");
+        Serial.print(uvc_format_ptr->state);
+        Serial.println(")");
+    }
+    Serial.print("補光燈模式 : ");
+    Serial.println(getLedModeName(ledMode));
+    Serial.print("補光燈亮度 : ");
+    Serial.print((ledBrightness + 1) * 25);
+    Serial.println("%");
+    Serial.print("目前亮燈   : ");
+    Serial.println(ledCurrentlyOn ? "ON" : "OFF");
+    Serial.print("ISP AE Gain: ");
+    Serial.println(currentAeGain);
+    Serial.println("指令: s=狀態 a=自動補光 o=恆亮 f=關閉 +=加亮 -=調暗");
+    Serial.println("===================================");
+}
+
+static void handleSerialCommand(char cmd) {
+    switch (cmd) {
+        case 's':
+        case 'S':
+            printStatus();
+            break;
+        case 'a':
+        case 'A':
+            ledMode = LED_MODE_AUTO;
+            Serial.println("[LED] 已切換為：自動補光");
+            break;
+        case 'o':
+        case 'O':
+            ledMode = LED_MODE_ON;
+            applyLedNow();
+            Serial.println("[LED] 已切換為：恆亮");
+            break;
+        case 'f':
+        case 'F':
+            ledMode = LED_MODE_OFF;
+            applyLedNow();
+            Serial.println("[LED] 已切換為：關閉");
+            break;
+        case '+':
+            if (ledBrightness < 3) {
+                ledBrightness++;
+            }
+            applyLedNow();
+            Serial.print("[LED] 亮度調整為 ");
+            Serial.print((ledBrightness + 1) * 25);
+            Serial.println("%");
+            break;
+        case '-':
+            if (ledBrightness > 0) {
+                ledBrightness--;
+            }
+            applyLedNow();
+            Serial.print("[LED] 亮度調整為 ");
+            Serial.print((ledBrightness + 1) * 25);
+            Serial.println("%");
+            break;
+        case '\r':
+        case '\n':
+            break;
+        default:
+            Serial.println("[提示] 未知指令，輸入 s 查看可用指令");
+            break;
+    }
+}
+
+// 由於 usb_uvcd.begin() 會阻塞於無窮迴圈，將補光燈與序列埠控制放在背景任務
+static void controlTask(void *pvParameters) {
+    (void)pvParameters;
+    unsigned long lastCheckMs = 0;
+    int lastFmt = -1, lastW = -1, lastH = -1, lastFps = -1, lastState = -1;
+
+    for (;;) {
+        while (Serial.available() > 0) {
+            handleSerialCommand((char)Serial.read());
+        }
+
+        if (uvc_format_ptr != NULL &&
+            (uvc_format_ptr->format != lastFmt ||
+             uvc_format_ptr->width != lastW ||
+             uvc_format_ptr->height != lastH ||
+             uvc_format_ptr->fps != lastFps ||
+             uvc_format_ptr->state != lastState)) {
+            lastFmt = uvc_format_ptr->format;
+            lastW = uvc_format_ptr->width;
+            lastH = uvc_format_ptr->height;
+            lastFps = uvc_format_ptr->fps;
+            lastState = uvc_format_ptr->state;
+            Serial.print("[UVC] 主機狀態變更 -> ");
+            Serial.print(getUvcFormatName(lastFmt));
+            Serial.print(" ");
+            Serial.print(lastW);
+            Serial.print("x");
+            Serial.print(lastH);
+            Serial.print("@");
+            Serial.print(lastFps);
+            Serial.print("fps state=");
+            Serial.println(lastState);
+        }
+
+        unsigned long now = millis();
+        if (now - lastCheckMs >= 500) {
+            lastCheckMs = now;
+            int aeGain = 0;
+            isp_get_ae_gain(&aeGain);
+            currentAeGain = aeGain;
+
+            if (ledMode == LED_MODE_AUTO) {
+                if (!ledCurrentlyOn && aeGain >= AE_GAIN_ON_THRESHOLD) {
+                    setLedOutput(true);
+                } else if (ledCurrentlyOn && aeGain <= AE_GAIN_OFF_THRESHOLD &&
+                           (now - ledTurnedOnMs >= LED_MIN_HOLD_MS)) {
+                    setLedOutput(false);
+                }
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(300);
+
+    Serial.println();
+    Serial.println("===========================================");
+    Serial.println("  EdgeBot UVC Webcam (HUB 8735 ultra)");
+    Serial.println("===========================================");
+    Serial.println("請將電腦連接至開發板的 Type-C OTG 埠作為 Webcam 使用");
+
+    // 初始化內建白光補光燈（Pin 13 / PF10）
+    cameraLed.attach(CAMERA_LED_PIN);
+    cameraLed.writeMicroseconds(0);
+
+    // 設定相機視訊通道（USB UVC 專用預設）
+    camera_uvcd.configVideoChannel(STREAM_CHANNEL, stream_config);
+    camera_uvcd.videoInit(STREAM_CHANNEL);
+
+    // 設定 USB UVC 輸出
+    usb_uvcd.configVideo(stream_config);
+
+    // 串接相機 -> USB UVC
+    videoStreamer.registerInput(camera_uvcd.getStream(STREAM_CHANNEL));
+    videoStreamer.registerOutput(usb_uvcd);
+    if (videoStreamer.begin() != 0) {
+        Serial.println("[錯誤] StreamIO 串接失敗！");
+    }
+
+    // 啟動相機串流
+    camera_uvcd.channelBegin(STREAM_CHANNEL);
+
+    // 啟動背景控制任務（自動補光 + 序列埠指令）
+    xTaskCreate(controlTask, "uvc_ctrl", 1024, NULL, tskIDLE_PRIORITY + 1, NULL);
+
+    printStatus();
+    Serial.println("[資訊] USB UVC 啟動中，等待主機連接...");
+
+    // 啟動 USB UVCD（內部為無窮迴圈，處理主機解析度／格式協商）
+    usb_uvcd.begin(camera_uvcd.getStream(STREAM_CHANNEL), videoStreamer.linker, STREAM_CHANNEL);
+}
+
+void loop() {
+    delay(1000);
+}
