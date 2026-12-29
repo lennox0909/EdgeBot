@@ -142,19 +142,114 @@ SDK 原本的 `cameraReSetParams()` 只更新編碼格式與 FPS、未更新寬�
 
 本分支（`feat/uvc-hand-skeleton`）已驗證可在**單條 Type-C OTG 線**上，**同時傳輸 UVC 影像與即時讀取 NPU 手部 21 點骨架座標**，不需要額外接 Debug 序列埠或 Wi-Fi。
 
-### 傳輸方式與 64-byte 封包格式
-透過 SDK 內建的 **UVC Extension Unit**（`Unit ID = 3`, `Control Selector = 0x0A`, `GET_CUR`，由 [uvc_ext_bridge.c](./uvc_ext_bridge.c) 註冊 `usbd_uvc_ext_get_cb`），每次回傳固定 **64 bytes**：
+### USB Control Transfer 請求參數
+透過 SDK 內建的 **UVC Extension Unit**（由 [uvc_ext_bridge.c](./uvc_ext_bridge.c) 註冊 `usbd_uvc_ext_get_cb`），主機端以標準 USB Control Transfer（Endpoint 0）輪詢讀取，不會中斷 UVC 視訊串流：
 
-| 位元組 | 內容 |
-| :--- | :--- |
-| `0..1` | Magic `'E'`, `'H'`（`0x45`, `0x48`） |
-| `2` | `flags`（`bit0` = 目前是否偵測到手部，`bit1` = 是否曾有資料） |
-| `3` | `gestureId`（`0`=無、`1`=握拳、`2`=比讚、`3`=比一、`4`=比耶、`5`=比三、`6`=比四、`7`=張開手掌、`8`=偵測到手部） |
-| `4..5` | `seq`（`uint16_t` LE，骨架更新序號） |
-| `6..7` | `cbCount`（`uint16_t` LE，NPU 回呼計數） |
-| `8..60` | 21 點 `(x, y)` 正規化座標，每軸 10-bit（`0..1023`），共 420 bits（53 bytes） |
-| `61..62` | 保留（`0`） |
-| `63` | XOR 校驗碼（bytes `0..62`） |
+| 參數 | 數值 | 說明 |
+| :--- | :--- | :--- |
+| `idVendor` (VID) | `0x1D6B` | Realtek AmebaPro2 UVC 預設 VID |
+| `idProduct` (PID) | `0x0102` | Realtek AmebaPro2 UVC 預設 PID |
+| `bmRequestType` | `0xA1` | Device-to-Host / Class / Interface |
+| `bRequest` | `0x81` | `UVC_GET_CUR`（讀取目前狀態） |
+| `wValue` | `0x0A00` | High byte = `Control Selector` (`0x0A` / `VendorCommand`)，Low byte = `0x00` |
+| `wIndex` | `0x0300` | High byte = `Unit ID` (`0x03`)，Low byte = VideoControl Interface (`0x00`) |
+| `wLength` | `64` | 固定回傳 **64 bytes** |
+
+### 64-byte 二進位封包結構
+
+| 位元組 | 型別 | 欄位 | 說明 |
+| :--- | :--- | :--- | :--- |
+| `0..1` | `char[2]` | `magic` | 固定為 `'E'`, `'H'`（`0x45`, `0x48`），用於辨識有效封包 |
+| `2` | `uint8` | `flags` | `bit0 (0x01)` = 目前是否偵測到手部（距上次更新 `< 900 ms`）；`bit1 (0x02)` = 開機後是否曾偵測過資料；其餘 bits 保留 |
+| `3` | `uint8` | `gestureId` | 手勢代碼（見下表）；未偵測到手部時固定為 `0` |
+| `4..5` | `uint16` LE | `seq` | 骨架更新序號（每次成功辨識並更新 21 點座標時 `+1`，溢位回繞 `0..65535`） |
+| `6..7` | `uint16` LE | `cbCount` | NPU HandLandmark 回呼累計次數（即使畫面無手掌也會遞增，可用來確認 NPU 運作中） |
+| `8..60` | 53 bytes | `points` | 21 個關鍵點的 `(x, y)` 正規化座標，共 `21 × 2 = 42` 個 **10-bit unsigned little-endian** 數值（`420 bits`，最後 4 bits 補 `0`） |
+| `61..62` | `uint8[2]` | `reserved` | 保留欄位（固定為 `0x00`） |
+| `63` | `uint8` | `checksum` | bytes `0..62` 逐位元組 `XOR` 校驗碼 |
+
+### `gestureId` 手勢代碼表
+
+| 代碼 | 中文 | OSD 英文標籤 | 說明 |
+| :---: | :--- | :--- | :--- |
+| `0` | 無手掌 | *(不顯示)* | 畫面中未偵測到手部 |
+| `1` | 握拳 | `FIST` | 0 指張開且拇指收合 |
+| `2` | 比讚 | `THUMBS UP` | 0 指張開且拇指張開 |
+| `3` | 比一 (食指) | `ONE` | 1 指張開 |
+| `4` | 比耶 (V) | `PEACE (V)` | 2 指張開 |
+| `5` | 比三 | `THREE` | 3 指張開 |
+| `6` | 比四 | `FOUR` | 4 指張開且拇指收合 |
+| `7` | 張開手掌 (五指) | `OPEN PALM` | 4 指張開且拇指張開 |
+| `8` | 偵測到手部 | `HAND` | 其他未歸類手勢 |
+
+### 10-bit 座標編碼／解碼規則
+- `payload = raw[8:61]`（共 53 bytes），採 **LSB-first（little-endian bit stream）** 連續排列。
+- 第 `i` 個關節點（`i = 0..20`）：
+  - `x10` 位於 bit offset `i * 20`（長度 10 bits，值域 `0..1023`）
+  - `y10` 位於 bit offset `i * 20 + 10`（長度 10 bits，值域 `0..1023`）
+- 還原為 `[0.0, 1.0]` 正規化座標：
+  ```python
+  x = x10 / 1023.0
+  y = y10 / 1023.0
+  ```
+- **座標系說明**：`(0, 0)` 為 NPU **中央正方形 `192×192` 辨識區** 的左上角，`(1, 1)` 為右下角。若要對應至 `16:9` 視訊畫面 `(W, H)`（例如 `1920×1080`）：
+  ```python
+  side = min(W, H)
+  px = x * side + (W - side) / 2
+  py = y * side + (H - side) / 2
+  ```
+
+### 21 個關節點編號與 22 條骨架連線
+- **關節編號**：
+  - `0`：手腕（Wrist）
+  - `1..4`：拇指（`4` 為指尖）
+  - `5..8`：食指（`8` 為指尖）
+  - `9..12`：中指（`12` 為指尖）
+  - `13..16`：無名指（`16` 為指尖）
+  - `17..20`：小指（`20` 為指尖）
+- **骨架連線（22 組）**：
+  ```text
+  (0,1), (1,2), (2,3), (3,4),
+  (5,6), (6,7), (7,8),
+  (9,10), (10,11), (11,12),
+  (13,14), (14,15), (15,16),
+  (17,18), (18,19), (19,20),
+  (0,5), (5,9), (9,13), (13,17), (0,17), (2,5)
+  ```
+
+### Python 解碼參考範例
+```python
+def read_bits_le(data: bytes, bit_pos: int, num_bits: int) -> int:
+    val = 0
+    for b in range(num_bits):
+        pos = bit_pos + b
+        if (data[pos >> 3] >> (pos & 7)) & 1:
+            val |= 1 << b
+    return val
+
+def parse_packet(raw: bytes):
+    assert len(raw) == 64 and raw[0:2] == b"EH"
+    xsum = 0
+    for b in raw[:63]:
+        xsum ^= b
+    assert xsum == raw[63], "checksum mismatch"
+
+    detected = bool(raw[2] & 0x01)
+    gesture_id = raw[3]
+    seq = raw[4] | (raw[5] << 8)
+    cb_count = raw[6] | (raw[7] << 8)
+
+    points = []
+    if detected:
+        payload = raw[8:61]
+        for i in range(21):
+            x10 = read_bits_le(payload, i * 20, 10)
+            y10 = read_bits_le(payload, i * 20 + 10, 10)
+            points.append((round(x10 / 1023.0, 3), round(y10 / 1023.0, 3)))
+    return detected, gesture_id, seq, cb_count, points
+```
+
+> 完整可執行程式請參考 [read_otg_skeleton.py](./tools/read_otg_skeleton.py) 與 [skeleton_viewer.py](./tools/skeleton_viewer.py)；韌體打包邏輯位於 [skeleton_tracker.h](./skeleton_tracker.h) 的 `packHandSkeletonPacket()`。
 
 ### 電腦端測試工具（macOS / `libusb`）
 1. **文字監控**：
