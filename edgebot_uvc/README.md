@@ -103,3 +103,33 @@ SDK 原本的 `cameraReSetParams()` 只更新編碼格式與 FPS、未更新寬�
 除上述 SDK 調整外，[edgebot_uvc.ino](./edgebot_uvc.ino) 也已直接處理兩項會導致 macOS `UVCAssistant` / `VideoToolbox` 拒絕串流或解碼的問題（無需額外修改 `libusbd.a`）：
 1. **設定 `probe.dwMaxPayloadTransferSize = 1000` 與 `commit.dwMaxPayloadTransferSize = 1000`**：SDK 預設為 `0`，macOS `UVCAssistant` 會回退預設 `3072` bytes，超過 Alt Setting 1 Endpoint 的 `wMaxPacketSize = 1000` 而報 `Invalid stream in pipe`。
 2. **將 `stream_config._w` / `_h` 對齊 `UVCD_pram.h` 的 `MAX_W × MAX_H`**：避免初始 VOE 編碼器尺寸與 UVC 協商尺寸不符導致 macOS `VideoToolbox` 回傳 `kVTParameterErr (-12902)`。
+
+## macOS 播放方式與裝置 Unique ID 說明
+
+### 常見軟體開啟與解析度選擇
+- **Photo Booth / QuickTime Player / VLC**：支援直接開啟 `EdgeBot Webcam`，但不提供解析度選單，會自動以最高解析度（`1920×1080` @ 24 fps）串流。
+  - **VLC GUI**：檔案 → 開啟擷取裝置（`⌘R`）→ 勾選視訊並選擇 `EdgeBot Webcam`。
+  - **VLC 指令**：
+    ```bash
+    /Applications/VLC.app/Contents/MacOS/VLC "avcapture://<Unique ID>"
+    ```
+- **OBS Studio**：新增「視訊擷取裝置」選擇 `EdgeBot Webcam`，可在預設選單中自由切換 `1920×1080` / `1280×720` / `640×480`。
+- **`ffplay`（指令列測試／自由切換解析度）**：
+  ```bash
+  ffplay -f avfoundation -pixel_format nv12 -video_size 1280x720 -framerate 24 -i "EdgeBot Webcam"
+  ```
+- **IINA**：未宣告 macOS 相機權限（`NSCameraUsageDescription`），無法直接開啟 USB 攝影機；如需使用 IINA 播放，可透過 `ffmpeg` 管線輸入：
+  ```bash
+  ffmpeg -f avfoundation -pixel_format nv12 -video_size 1920x1080 -framerate 24 -i "EdgeBot Webcam" -f matroska -c:v rawvideo - | /Applications/IINA.app/Contents/MacOS/iina-cli --stdin --mpv-profile=low-latency --mpv-untimed
+  ```
+
+### macOS Unique ID（例如 `0x11000001d6b0102`）說明
+透過 `system_profiler SPCameraDataType` 查到的 Unique ID 是 macOS 分配給該 USB 攝影機的唯一裝置識別碼，由 3 段十六進位數值組成（補齊前導零為 `0x01100000` + `1d6b` + `0102`）：
+
+| 區段 | 十六進位範例 | 意義 |
+| :--- | :--- | :--- |
+| **USB 連接埠位置（`locationID`）** | `01100000` | 目前插在 Mac 的哪一個 USB 控制器與連接埠（十進位 `17825792`） |
+| **廠商代碼（Vendor ID / VID）** | `1d6b` | 十進位 `7531`，Linux Foundation（Realtek AmebaPro2 UVC 驅動預設 VID） |
+| **產品代碼（Product ID / PID）** | `0102` | 十進位 `258`，USB Gadget Webcam 預設 PID |
+
+> 若將開發板改插到不同 Type-C 孔或換到其他電腦（例如 Mac mini），前段的 `locationID` 會跟著改變，可重新執行 `system_profiler SPCameraDataType` 查詢新的 Unique ID。
