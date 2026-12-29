@@ -8,7 +8,7 @@
 - [x] 整合內建白光補光燈（Pin 13 / `PF10`）與 ISP `AE Gain` 自動低亮度補光（背景 FreeRTOS 任務）
 - [x] 支援序列埠互動指令控制補光燈與檢視 UVC 狀態變更日誌
 - [x] **Windows**：已實測可正常顯示畫面
-- [ ] **macOS（Photo Booth / QuickTime）**：已修正多項 UVC 描述子問題（詳見下方），**待實測驗證**
+- [x] **macOS（AVFoundation / Photo Booth / QuickTime）**：已實測可正常顯示畫面，並支援 **720p（預設）/ 1080p / 480p** 動態切換（24 / 15 / 10 fps）
 
 ## 硬體接線提醒
 
@@ -23,14 +23,25 @@ HUB 8735 ultra 具有**兩個 Type-C 連接埠**，用途不同：
 
 ## 編譯與燒錄
 
-```powershell
+```bash
 cd edgebot_uvc
 arduino-cli compile
+# Windows:
 arduino-cli upload -p COM5
 arduino-cli monitor -p COM5 -c baudrate=115200
+# macOS:
+arduino-cli upload -p /dev/cu.usbserial-110
+arduino-cli monitor -p /dev/cu.usbserial-110 -c baudrate=115200
 ```
 
 > 若燒錄時出現 `Uart boot fail` / `upload fail`，請先拔除 **OTG 線**（避免反向供電影響自動重啟），或手動進入燒錄模式（按住功能鍵 → 按一下 RST → 放開功能鍵）。
+>
+> **macOS 安裝 `ideasHatch:AmebaPro2` 提醒**：若 `arduino-cli core install ideasHatch:AmebaPro2` 出現 `ameba_pro2_nn_models@1.0.3` checksum 不符（官方 `ideasHatch.json` 中 macOS URL 誤植為 `1.0.2`），可先手動下載正確的 `1.0.3` 壓縮檔至快取再重跑安裝：
+> ```bash
+> curl -fL -o ~/Library/Arduino15/staging/packages/ameba_pro2_nn_models-1.0.3.tar.gz \
+>   https://github.com/ideashatch/HUB-8735/raw/main/amebapro2_arduino/Arduino_package/release/ameba_pro2_nn_models-1.0.3.tar.gz
+> arduino-cli core install ideasHatch:AmebaPro2
+> ```
 
 ## 序列埠指令（`115200` baud）
 
@@ -55,10 +66,10 @@ arduino-cli monitor -p COM5 -c baudrate=115200
 若要在其他電腦重現此修正，請修改以下兩個檔案：
 
 ### 1. `libraries/USB/src/UVCD_pram.h`
-改為僅啟用 **MJPEG 1280×720**：
+維持 `MAX_W = 1920`、`MAX_H = 1080`（確保 VOE 預留 1080p 緩衝區），並僅啟用 **MJPEG**：
 ```c
-#define VIDEO_FHD_WIDTH_UVCD  1280
-#define VIDEO_FHD_HEIGHT_UVCD 720
+#define VIDEO_FHD_WIDTH_UVCD  1920
+#define VIDEO_FHD_HEIGHT_UVCD 1080
 
 #define UVCD_YUY2 0
 #define UVCD_NV12 0
@@ -74,9 +85,21 @@ arduino-cli monitor -p COM5 -c baudrate=115200
    // .bLength = UVC_DT_INPUT_HEADER_SIZE(1, UVCD_NUM_FORMATS),
    // .bNumFormats = UVCD_NUM_FORMATS,
    ```
-2. **修正 `uvc_format_mjpg`**：
+2. **修正 `uvc_format_mjpg` 並宣告 3 組解析度**：
    - `.bFormatIndex = (UVCD_NUM_FORMATS == 1) ? 1 : (FORMAT_TYPE_MJPEG + 1),`
+   - `.bNumFrameDescriptors = 3,`
    - `.bmFlags = 0,`（不可設為 `1`，否則 macOS 會誤認 MJPEG 為固定大小影格而丟棄畫面）
-3. **放大 `uvc_frame_mjpg_1080p.dwMaxVideoFrameBufferSize`**：
-   - 由 `cpu_to_le32(460800)` 改為 `cpu_to_le32(MAX_W * MAX_H * 2)`
+   - `.bDefaultFrameIndex = 1,`
+3. **新增三組 `UVC_FRAME_MJPEG(3)` 描述子**（每組 `dwMaxVideoFrameBufferSize = cpu_to_le32(w * h * 2)`）並加入 `uvc_fs_streaming_cls[]`、`uvc_hs_streaming_cls[]`、`usbd_uvc_descriptors_FS[]`、`usbd_uvc_descriptors_HS[]` 與 `uvc_frames_mjpeg[]`：
+   - Frame 1（預設）：`1280×720`
+   - Frame 2：`1920×1080`
+   - Frame 3：`640×480`
 4. **讓 `uvc_formats[]` 加上對應的 `#if UVCD_*` 保護**，確保 `bFormatIndex = 1` 時索引正確指向 `FORMAT_TYPE_MJPEG`。
+
+### 3. `cores/ambpro2/video_drv.h`、`video_drv.c` 與 `libraries/USB/src/UVCD.cpp`（動態切換解析度）
+SDK 原本的 `cameraReSetParams()` 只更新編碼格式與 FPS、未更新寬高。需補上 `cameraReSetResolution(int width, int height)`（對應更新 `video_params.resolution` / `width` / `height`），並在 `UVCD.cpp` 偵測到主機變更格式／解析度時先呼叫 `cameraReSetResolution(uvc_format_ptr->width, uvc_format_ptr->height)`。
+
+### 4. 已內建於 `edgebot_uvc.ino` 的兩項 macOS 關鍵修正
+除上述 SDK 調整外，[edgebot_uvc.ino](./edgebot_uvc.ino) 也已直接處理兩項會導致 macOS `UVCAssistant` / `VideoToolbox` 拒絕串流或解碼的問題（無需額外修改 `libusbd.a`）：
+1. **設定 `probe.dwMaxPayloadTransferSize = 1000` 與 `commit.dwMaxPayloadTransferSize = 1000`**：SDK 預設為 `0`，macOS `UVCAssistant` 會回退預設 `3072` bytes，超過 Alt Setting 1 Endpoint 的 `wMaxPacketSize = 1000` 而報 `Invalid stream in pipe`。
+2. **將 `stream_config._w` / `_h` 對齊 `UVCD_pram.h` 的 `MAX_W × MAX_H`**：避免初始 VOE 編碼器尺寸與 UVC 協商尺寸不符導致 macOS `VideoToolbox` 回傳 `kVTParameterErr (-12902)`。

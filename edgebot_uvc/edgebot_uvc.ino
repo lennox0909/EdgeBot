@@ -26,11 +26,13 @@
 #include "StreamIO.h"
 #include "VideoStream.h"
 #include "UVCD.h"
+#include "UVCD_pram.h"
 
 extern "C" {
 #include "isp_ctrl_api.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "uvc/inc/usbd_uvc_desc.h"
 }
 
 // ================= 系統參數 =================
@@ -268,9 +270,20 @@ void setup() {
     cameraLed.attach(CAMERA_LED_PIN);
     cameraLed.writeMicroseconds(0);
 
+    // 讓編碼器解析度與 UVCD_pram.h 描述子（MAX_W x MAX_H）一致，
+    // 避免 macOS VideoToolbox 因 JPEG 尺寸與 UVC 協商尺寸不符回傳 kVTParameterErr (-12902)
+    stream_config._resolution = (MAX_W == 1280 && MAX_H == 720) ? VIDEO_HD : VIDEO_FHD;
+    stream_config._w = MAX_W;
+    stream_config._h = MAX_H;
+
     // 設定相機視訊通道（USB UVC 專用預設）
     camera_uvcd.configVideoChannel(STREAM_CHANNEL, stream_config);
     camera_uvcd.videoInit(STREAM_CHANNEL);
+
+    // macOS UVCAssistant 要求 Probe/Commit 回報的 dwMaxPayloadTransferSize
+    // 不可為 0（否則會預設 3072，超過 Alt 1 Endpoint wMaxPacketSize=1000 而導致串流啟動失敗）
+    probe.dwMaxPayloadTransferSize = 1000;
+    commit.dwMaxPayloadTransferSize = 1000;
 
     // 設定 USB UVC 輸出
     usb_uvcd.configVideo(stream_config);
