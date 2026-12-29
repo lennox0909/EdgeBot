@@ -9,6 +9,8 @@
 - [x] 支援序列埠互動指令控制補光燈與檢視 UVC 狀態變更日誌
 - [x] **Windows**：已實測可正常顯示畫面
 - [x] **macOS（AVFoundation / Photo Booth / QuickTime）**：已實測可正常顯示畫面，並支援 **720p（預設）/ 1080p / 480p** 動態切換（24 / 15 / 10 fps）
+- [x] **NPU 手掌與 21 點手部骨架偵測**：已整合 Channel 3 RGB `192×192` → `PalmDetection` → `HandLandmark`（[skeleton_tracker.h](./skeleton_tracker.h)）
+- [x] **單條 OTG 線傳輸 21 點座標（可行性驗證通過）**：透過 **UVC Extension Unit（Unit ID 3, `CS 0x0A`, `GET_CUR`）** 在不中斷視訊串流的情況下即時讀取 64-byte 骨架封包（延遲約 `1.0 ms`）
 
 ## 硬體接線提醒
 
@@ -47,7 +49,8 @@ arduino-cli monitor -p /dev/cu.usbserial-110 -c baudrate=115200
 
 | 指令 | 功能 |
 | :--- | :--- |
-| `s` | 顯示目前狀態（UVC 協商格式／解析度／FPS、補光燈模式、亮度、`AE Gain`） |
+| `s` | 顯示目前狀態（UVC 協商格式／解析度／FPS、補光燈模式、亮度、`AE Gain`、NPU `cb`/`seq`/手勢） |
+| `h` | 輸出目前手部 21 點座標與手勢 JSON |
 | `a` | 補光燈切換為 **自動（低亮度補光）** |
 | `o` | 補光燈切換為 **恆亮** |
 | `f` | 補光燈切換為 **關閉** |
@@ -133,3 +136,35 @@ SDK 原本的 `cameraReSetParams()` 只更新編碼格式與 FPS、未更新寬�
 | **產品代碼（Product ID / PID）** | `0102` | 十進位 `258`，USB Gadget Webcam 預設 PID |
 
 > 若將開發板改插到不同 Type-C 孔或換到其他電腦（例如 Mac mini），前段的 `locationID` 會跟著改變，可重新執行 `system_profiler SPCameraDataType` 查詢新的 Unique ID。
+
+## OTG 即時傳輸 21 點手部骨架（UVC Extension Unit 實測）
+
+本分支（`feat/uvc-hand-skeleton`）已驗證可在**單條 Type-C OTG 線**上，**同時傳輸 UVC 影像與即時讀取 NPU 手部 21 點骨架座標**，不需要額外接 Debug 序列埠或 Wi-Fi。
+
+### 傳輸方式與 64-byte 封包格式
+透過 SDK 內建的 **UVC Extension Unit**（`Unit ID = 3`, `Control Selector = 0x0A`, `GET_CUR`，由 [uvc_ext_bridge.c](./uvc_ext_bridge.c) 註冊 `usbd_uvc_ext_get_cb`），每次回傳固定 **64 bytes**：
+
+| 位元組 | 內容 |
+| :--- | :--- |
+| `0..1` | Magic `'E'`, `'H'`（`0x45`, `0x48`） |
+| `2` | `flags`（`bit0` = 目前是否偵測到手部，`bit1` = 是否曾有資料） |
+| `3` | `gestureId`（`0`=無、`1`=握拳、`2`=比讚、`3`=比一、`4`=比耶、`5`=比三、`6`=比四、`7`=張開手掌、`8`=偵測到手部） |
+| `4..5` | `seq`（`uint16_t` LE，骨架更新序號） |
+| `6..7` | `cbCount`（`uint16_t` LE，NPU 回呼計數） |
+| `8..60` | 21 點 `(x, y)` 正規化座標，每軸 10-bit（`0..1023`），共 420 bits（53 bytes） |
+| `61..62` | 保留（`0`） |
+| `63` | XOR 校驗碼（bytes `0..62`） |
+
+### 電腦端測試工具（macOS / `libusb`）
+```bash
+python3 edgebot_uvc/tools/read_otg_skeleton.py --hz 15
+```
+
+### 實測結果
+- **單獨讀取延遲**：`0.9 – 1.3 ms`（64 bytes，Magic 與 XOR 校驗碼 100% 通過）
+- **與 1280×720 MJPEG 視訊並行**：`ffmpeg` 同時錄影期間 30/30 次輪詢全數成功、無 USB 衝突或斷線（啟動後 `0.7 – 59 ms`）
+- **實測辨識輸出範例**：
+  ```text
+  [1]  1.1ms | cb=  244 seq= 111 | detected=True gesture=張開手掌 (五指) | wrist=(0.537, 0.877) index_tip=(0.265, 0.095)
+  [30] 1.2ms | cb=  255 seq= 121 | detected=True gesture=張開手掌 (五指) | wrist=(0.568, 0.847) index_tip=(0.283, 0.043)
+  ```

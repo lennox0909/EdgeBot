@@ -27,16 +27,22 @@
 #include "VideoStream.h"
 #include "UVCD.h"
 #include "UVCD_pram.h"
+#include "NNGestureDetection.h"
 
 extern "C" {
 #include "isp_ctrl_api.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include "uvc/inc/usbd_uvc_desc.h"
+void register_uvc_ext_get_cb(void (*cb)(unsigned char *, unsigned short));
 }
+
+#include "skeleton_tracker.h"
 
 // ================= 系統參數 =================
 #define STREAM_CHANNEL        0
+#define NN_CHANNEL            3
+#define NN_WIDTH              192
+#define NN_HEIGHT             192
 #define CAMERA_LED_PIN        13          // HUB 8735 ultra 內建白光補光燈 (PF10)
 #define UVC_DEVICE_NAME       "EdgeBot Webcam"
 
@@ -53,10 +59,18 @@ enum LedMode {
 };
 
 VideoSetting stream_config(USB_UVCD_STREAM_PRESET);
+VideoSetting configNN(NN_WIDTH, NN_HEIGHT, 10, VIDEO_RGB, 0);
 Video camera_uvcd;
 UVCD usb_uvcd(UVC_DEVICE_NAME);
 StreamIO videoStreamer(1, 1);
+StreamIO nnStreamer(1, 1);
+SkeletonOnlyTracker skeletonTracker;
+NNGestureDetection nnModelSelector; // 供 AmebaPro2 prebuild 打包 PalmDetection + HandLandmark 模型
 CameraLED cameraLed;
+
+static void onUvcExtGetHandSkeleton(unsigned char *buf, unsigned short len) {
+    packHandSkeletonPacket((uint8_t *)buf, (uint16_t)len);
+}
 
 static volatile uint8_t ledMode = LED_MODE_AUTO;
 static volatile uint8_t ledBrightness = 1; // 0:25%, 1:50%, 2:75%, 3:100%
@@ -147,7 +161,13 @@ static void printStatus() {
     Serial.println(ledCurrentlyOn ? "ON" : "OFF");
     Serial.print("ISP AE Gain: ");
     Serial.println(currentAeGain);
-    Serial.println("指令: s=狀態 a=自動補光 o=恆亮 f=關閉 +=加亮 -=調暗");
+    Serial.print("NPU 骨架   : cb=");
+    Serial.print(g_handState.cbCount);
+    Serial.print(" seq=");
+    Serial.print(g_handState.frameSeq);
+    Serial.print(" gesture=");
+    Serial.println(g_handState.gesture);
+    Serial.println("指令: s=狀態 h=手部21點JSON a=自動補光 o=恆亮 f=關閉 +=加亮 -=調暗");
     Serial.println("===================================");
 }
 
@@ -156,6 +176,10 @@ static void handleSerialCommand(char cmd) {
         case 's':
         case 'S':
             printStatus();
+            break;
+        case 'h':
+        case 'H':
+            Serial.println(buildHandSkeletonJson());
             break;
         case 'a':
         case 'A':
@@ -276,9 +300,13 @@ void setup() {
     stream_config._w = MAX_W;
     stream_config._h = MAX_H;
 
-    // 設定相機視訊通道（USB UVC 專用預設）
+    // 宣告使用 Palm Detection + Hand Landmark NPU 模型（AmebaPro2 prebuild 會據此打包 .nb 模型）
+    nnModelSelector.modelSelect(GESTURE_DETECTION, NA_MODEL, NA_MODEL, NA_MODEL, NA_MODEL, NA_MODEL, DEFAULT_PALMDETECT, DEFAULT_HANDLANDMARK);
+
+    // 設定相機視訊通道（Channel 0: USB UVC；Channel 3: RGB NPU 手部骨架）
     camera_uvcd.configVideoChannel(STREAM_CHANNEL, stream_config);
-    camera_uvcd.videoInit(STREAM_CHANNEL);
+    camera_uvcd.configVideoChannel(NN_CHANNEL, configNN);
+    camera_uvcd.videoInit();
 
     // macOS UVCAssistant 要求 Probe/Commit 回報的 dwMaxPayloadTransferSize
     // 不可為 0（否則會預設 3072，超過 Alt 1 Endpoint wMaxPacketSize=1000 而導致串流啟動失敗）
@@ -288,6 +316,9 @@ void setup() {
     // 設定 USB UVC 輸出
     usb_uvcd.configVideo(stream_config);
 
+    // 註冊 UVC Extension Unit (Unit ID 3, CS 0x0A) GET_CUR 回呼，透過 OTG 傳送 21 點手部骨架
+    register_uvc_ext_get_cb(onUvcExtGetHandSkeleton);
+
     // 串接相機 -> USB UVC
     videoStreamer.registerInput(camera_uvcd.getStream(STREAM_CHANNEL));
     videoStreamer.registerOutput(usb_uvcd);
@@ -295,8 +326,20 @@ void setup() {
         Serial.println("[錯誤] StreamIO 串接失敗！");
     }
 
+    // 啟動 NPU 手掌與 21 點骨架偵測（Channel 3 RGB -> PalmDetection -> HandLandmark）
+    skeletonTracker.configVideo(configNN);
+    skeletonTracker.begin();
+    nnStreamer.registerInput(camera_uvcd.getStream(NN_CHANNEL));
+    nnStreamer.setStackSize();
+    nnStreamer.setTaskPriority();
+    nnStreamer.registerOutput(skeletonTracker);
+    if (nnStreamer.begin() != 0) {
+        Serial.println("[錯誤] Skeleton StreamIO 串接失敗！");
+    }
+
     // 啟動相機串流
     camera_uvcd.channelBegin(STREAM_CHANNEL);
+    camera_uvcd.channelBegin(NN_CHANNEL);
 
     // 啟動背景控制任務（自動補光 + 序列埠指令）
     xTaskCreate(controlTask, "uvc_ctrl", 1024, NULL, tskIDLE_PRIORITY + 1, NULL);
