@@ -3,7 +3,7 @@
 基於 `realtek:AmebaPro2@4.1.0` 底層 `usbd_register_class()` 從零實作的**單線複合 USB 影音裝置**，只需右側一條 **Micro USB 2 (OTG)** 線接上電腦，即可免驅動同時使用攝影機與麥克風（裝置名稱：**`AMB82-MINI Webcam & Mic`**）。
 
 ## 架構與技術規格
-* **USB 複合裝置（IAD）**：VID `0x0BDA` / PID `0x8736`，運行於 `USB_SPEED_HIGH_IN_FULL`（FIFO PIO 模式 `dma_enable = 0`）。
+* **USB 複合裝置（IAD）**：VID `0x0BDA` / PID `0x8739`，運行於 `USB_SPEED_HIGH_IN_FULL`（FIFO PIO 模式 `dma_enable = 0`）。
 * **影像（UVC 1.1 Bulk MJPEG）**：
   * Interface 0 (VC) + Interface 1 (VS)
   * **EP1 IN (`0x81`, Bulk)**，使用獨立 NPTX FIFO
@@ -11,7 +11,8 @@
 * **音訊（UAC 1.0 ISOC PCM）**：
   * Interface 2 (AC) + Interface 3 (AS Alt0/Alt1)
   * **EP3 IN (`0x83`, Isochronous)**，使用獨立 PTX FIFO 搭配 `SOF` 看門狗
-  * 格式 `16 kHz / 16-bit / Mono PCM`（板載類比麥克風 `USE_AUDIO_AMIC` + `+30 dB`）
+  * 格式 **`48 kHz / 16-bit / Mono PCM`**（每 1 ms 傳送 96 bytes，板載類比麥克風 `USE_AUDIO_AMIC`）
+  * **硬體增益控制（UAC Feature Unit）**：支援直接拉動 **macOS 系統設定 → 聲音 → 輸入音量滑桿**（0～+40 dB，自動對應硬體類比增益 `+0/+20/+30/+40 dB` ＋ 數位 ADC 微調）與靜音；序列埠也支援 `0/1/2/3`（類比增益）、`+ / -`（數位增益）、`m`（靜音）。
 * **實測驗證**：macOS **QuickTime Player（新增影片錄製）** 免驅動同時輸出即時影像與聲音。
 
 ## 編譯與燒錄

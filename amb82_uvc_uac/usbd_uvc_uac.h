@@ -10,11 +10,12 @@ extern "C" {
 
 bool usbd_uvc_uac_begin(void);
 
-// UAC 1.0 音訊介面（16 kHz / 16-bit / Mono PCM）
+// UAC 1.0 音訊介面（48 kHz / 16-bit / Mono PCM + Feature Unit 增益／靜音控制）
 void usbd_uac_ring_write(const uint8_t *data, uint32_t len);
 uint8_t usbd_uac_is_streaming(void);
 void usbd_uac_set_test_tone(uint8_t enable);
 uint8_t usbd_uac_get_test_tone(void);
+bool usbd_uac_poll_gain_change(uint8_t *out_mute, int16_t *out_vol_db_q8);
 
 // UVC 1.1 影像介面（640x480 MJPEG Bulk）
 uint8_t usbd_uvc_is_streaming(void);

@@ -71,7 +71,7 @@ public:
 
 // 640x480 @ 15fps MJPEG（snapshot=1 允許 Camera.getImage 取得單張 JPEG）
 VideoSetting configV(VIDEO_VGA, 15, VIDEO_JPEG, 1);
-AudioSetting configA(16000, 1, USE_AUDIO_AMIC);
+AudioSetting configA(48000, 1, USE_AUDIO_AMIC);
 Audio audio;
 UacPcmSink uacSink;
 StreamIO audioStreamer(1, 1);
@@ -84,15 +84,72 @@ static uint32_t g_imgLen = 0;
 unsigned long lastFrameMs = 0;
 unsigned long lastStatMs = 0;
 
+uint8_t curAMicBoost = MIC_30DB;
+uint8_t curAdcGain = 85;   // 0 ~ 100
+uint8_t curMicMuted = 0;
+
+const char *boostLabel(uint8_t b) {
+    switch (b) {
+        case MIC_0DB:  return "+0 dB";
+        case MIC_20DB: return "+20 dB";
+        case MIC_40DB: return "+40 dB";
+        default:       return "+30 dB";
+    }
+}
+
+void applyMicGain(uint8_t boost, uint8_t adcGain, uint8_t muted) {
+    curAMicBoost = boost;
+    curAdcGain = adcGain > 100 ? 100 : adcGain;
+    curMicMuted = muted ? 1 : 0;
+    audio.setAMicBoost(curAMicBoost);
+    audio.setMicGain(curAdcGain);
+    audio.muteMic(curMicMuted);
+    Serial.print("[Gain] 類比增益=");
+    Serial.print(boostLabel(curAMicBoost));
+    Serial.print(" | 數位增益=");
+    Serial.print(curAdcGain);
+    Serial.print("% | 靜音=");
+    Serial.println(curMicMuted ? "是" : "否");
+}
+
+// 將電腦端 UAC 音量滑桿 (0 ~ +40 dB, Q8) 映射至硬體類比增益 + 數位微調
+void applyHostUacGain(uint8_t mute, int16_t volQ8) {
+    int db = volQ8 / 256;
+    if (db < 0) db = 0;
+    if (db > 40) db = 40;
+
+    uint8_t boost = MIC_0DB;
+    uint8_t adc = 100;
+    if (db <= 10) {
+        boost = MIC_0DB;
+        adc = (uint8_t)(40 + db * 6);        // 40% ~ 100%
+    } else if (db <= 22) {
+        boost = MIC_20DB;
+        adc = (uint8_t)(52 + (db - 10) * 4); // 52% ~ 100%
+    } else if (db <= 32) {
+        boost = MIC_30DB;
+        adc = (uint8_t)(50 + (db - 22) * 5); // 50% ~ 100%
+    } else {
+        boost = MIC_40DB;
+        adc = (uint8_t)(60 + (db - 32) * 5); // 60% ~ 100%
+    }
+    Serial.print("[USB主機調整音量] ");
+    Serial.print(db);
+    Serial.println(" dB");
+    applyMicGain(boost, adc, mute);
+}
+
 void printHelp() {
     Serial.println("=========================================");
     Serial.println("  AMB82-MINI 複合 USB 視訊＋麥克風");
     Serial.println("=========================================");
     Serial.println("  USB 裝置名稱 : AMB82-MINI Webcam & Mic");
     Serial.println("  影像 (UVC)   : 640x480 @ 15fps MJPEG (Bulk EP1)");
-    Serial.println("  音訊 (UAC)   : 16kHz / 16-bit / Mono (ISOC EP3)");
-    Serial.println("  請將右側 [Micro USB 2 (OTG)] 接到電腦！");
-    Serial.println("  序列埠指令   : [t] 切換 1kHz 測試音 / 麥克風  [s] 狀態");
+    Serial.println("  音訊 (UAC)   : 48kHz / 16-bit / Mono (ISOC EP3)");
+    Serial.println("  增益控制     : 支援 macOS 系統輸入音量滑桿直接調整！");
+    Serial.println("  序列埠指令   : [0/1/2/3] 類比增益 +0/+20/+30/+40 dB");
+    Serial.println("                 [+ / -]   數位增益 ±10%  [m] 靜音");
+    Serial.println("                 [t] 切換 1kHz 測試音      [s] 狀態");
     Serial.println("=========================================");
 }
 
@@ -111,10 +168,11 @@ void setup() {
     Camera.videoInit();
     Camera.channelBegin(0);
 
-    Serial.println("[系統] 初始化板載類比麥克風 (16kHz / 16-bit / Mono)...");
+    Serial.println("[系統] 初始化板載類比麥克風 (48kHz / 16-bit / Mono)...");
     audio.configAudio(configA);
-    audio.setAMicBoost(MIC_30DB);
+    audio.setAMicBoost(curAMicBoost);
     audio.begin();
+    audio.setMicGain(curAdcGain);
 
     if (!uacSink.begin()) {
         Serial.println("[錯誤] UAC PCM Sink 初始化失敗！");
@@ -142,6 +200,13 @@ void loop() {
     uint8_t uvcOn = usbd_uvc_is_streaming();
     uint8_t uacOn = usbd_uac_is_streaming();
     digitalWrite(LED_G, (uvcOn || uacOn) ? HIGH : LOW);
+
+    // 套用電腦端系統音量滑桿／靜音調整
+    uint8_t hostMute = 0;
+    int16_t hostVolQ8 = 0;
+    if (usbd_uac_poll_gain_change(&hostMute, &hostVolQ8)) {
+        applyHostUacGain(hostMute, hostVolQ8);
+    }
 
     // 當電腦開啟攝影機且前一幀已傳送完畢，擷取下一張 JPEG 並送出
     unsigned long now = millis();
@@ -188,6 +253,20 @@ void loop() {
             usbd_uac_set_test_tone(nextTone);
             Serial.print("[UAC] 已切換音源為：");
             Serial.println(nextTone ? "1 kHz 測試音" : "板載類比麥克風");
+        } else if (cmd == '0') {
+            applyMicGain(MIC_0DB, curAdcGain, curMicMuted);
+        } else if (cmd == '1') {
+            applyMicGain(MIC_20DB, curAdcGain, curMicMuted);
+        } else if (cmd == '2') {
+            applyMicGain(MIC_30DB, curAdcGain, curMicMuted);
+        } else if (cmd == '3') {
+            applyMicGain(MIC_40DB, curAdcGain, curMicMuted);
+        } else if (cmd == '+' || cmd == '=') {
+            applyMicGain(curAMicBoost, curAdcGain + 10 > 100 ? 100 : curAdcGain + 10, curMicMuted);
+        } else if (cmd == '-' || cmd == '_') {
+            applyMicGain(curAMicBoost, curAdcGain >= 10 ? curAdcGain - 10 : 0, curMicMuted);
+        } else if (cmd == 'm' || cmd == 'M') {
+            applyMicGain(curAMicBoost, curAdcGain, !curMicMuted);
         } else if (cmd == 's' || cmd == 'S') {
             printHelp();
         }

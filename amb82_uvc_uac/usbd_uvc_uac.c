@@ -4,9 +4,9 @@
 
 // ================= 複合裝置規格參數 =================
 // 影像 (UVC 1.1 Bulk): 640x480 @ 15fps MJPEG -> EP1 IN (0x81)
-// 音訊 (UAC 1.0 ISOC): 16kHz / 16-bit / Mono PCM -> EP3 IN (0x83)
+// 音訊 (UAC 1.0 ISOC): 48kHz / 16-bit / Mono PCM -> EP3 IN (0x83)
 #define COMP_VID               0x0BDAU  // Realtek
-#define COMP_PID               0x8736U  // AMB82-MINI Composite Webcam & Mic
+#define COMP_PID               0x8739U  // AMB82-MINI Composite Webcam & 48kHz Mic (Gain Control)
 
 #define UVC_BULK_IN_EP         0x81U    // EP1 Bulk IN (NPTX FIFO)
 #define UVC_FS_MPS             64U
@@ -17,16 +17,25 @@
 #define UVC_FRAME_INTERVAL     666666UL // 15 fps (100ns 單位: 10,000,000 / 15)
 #define UVC_MAX_FRAME_SIZE     65536UL
 
-#define UAC_SAMPLE_RATE        16000U
+#define UAC_SAMPLE_RATE        48000U
 #define UAC_CHANNELS           1U
 #define UAC_BYTES_PER_SAMPLE   2U
-#define UAC_PACKET_BYTES       (UAC_SAMPLE_RATE / 1000U * UAC_CHANNELS * UAC_BYTES_PER_SAMPLE) // 32 bytes
+#define UAC_PACKET_BYTES       (UAC_SAMPLE_RATE / 1000U * UAC_CHANNELS * UAC_BYTES_PER_SAMPLE) // 96 bytes/ms
 #define UAC_ISOC_IN_EP         0x83U    // EP3 ISOC IN (PTX FIFO)
-#define UAC_ISOC_MPS           64U
-#define UAC_RING_SIZE          8192U
+#define UAC_ISOC_MPS           128U
+#define UAC_RING_SIZE          16384U
 #define UAC_RING_MASK          (UAC_RING_SIZE - 1U)
 
-#define COMP_CFG_DESC_LEN      242U
+#define COMP_CFG_DESC_LEN      251U
+
+// UAC Feature Unit (Entity 5): 0 dB ~ +40 dB (1/256 dB 單位)
+#define UAC_FU_ID              0x05U
+#define UAC_FU_MUTE_CONTROL    0x01U
+#define UAC_FU_VOLUME_CONTROL  0x02U
+#define UAC_VOL_MIN_Q8         ((int16_t)0x0000)  //   0 dB
+#define UAC_VOL_MAX_Q8         ((int16_t)0x2800)  // +40 dB (40 * 256)
+#define UAC_VOL_RES_Q8         ((int16_t)0x0100)  //   1 dB (256)
+#define UAC_VOL_DEF_Q8         ((int16_t)0x1E00)  // +30 dB (30 * 256)
 
 // UVC Class Requests
 #define UVC_SET_CUR            0x01U
@@ -50,22 +59,30 @@ static volatile uint32_t g_uacRingTail = 0;
 static uint8_t g_uacRingBuf[UAC_RING_SIZE];
 static volatile uint8_t g_uacStreaming = 0;
 static volatile uint8_t g_uacTestTone = 0;
+static volatile uint8_t g_uacMute = 0;
+static volatile int16_t g_uacVolQ8 = UAC_VOL_DEF_Q8;
+static volatile uint8_t g_uacGainDirty = 0;
 static volatile uint32_t g_uacTxPackets = 0;
 static volatile uint32_t g_uacUnderruns = 0;
 static volatile uint32_t g_uacMicBytes = 0;
 static volatile uint32_t g_uacSofMiss = 0;
 static uint32_t g_uacTonePhase = 0;
-static uint8_t g_uacTxBuf[64] __attribute__((aligned(32)));
+static uint8_t g_uacTxBuf[128] __attribute__((aligned(32)));
 
-static const int16_t kSine1kHz[16] = {
-    0, 6270, 11585, 15137, 16384, 15137, 11585, 6270,
-    0, -6270, -11585, -15137, -16384, -15137, -11585, -6270
+// 48 kHz 取樣下的 1 kHz 測試正弦波（每週期 48 個樣本）
+static const int16_t kSine1kHz[48] = {
+    0, 2139, 4240, 6270, 8192, 9974, 11585, 12998,
+    14189, 15137, 15826, 16244, 16384, 16244, 15826, 15137,
+    14189, 12998, 11585, 9974, 8192, 6270, 4240, 2139,
+    0, -2139, -4240, -6270, -8192, -9974, -11585, -12998,
+    -14189, -15137, -15826, -16244, -16384, -16244, -15826, -15137,
+    -14189, -12998, -11585, -9974, -8192, -6270, -4240, -2139
 };
 
 // --- UVC 狀態 ---
 static volatile uint8_t g_uvcStreaming = 0;
 static volatile uint8_t g_uvcFrameBusy = 0;
-static volatile uint8_t g_uvcEp0Pending = 0; // 1 = Probe SET_CUR, 2 = Commit SET_CUR
+static volatile uint8_t g_ep0Pending = 0; // 1=UVC Probe, 2=UVC Commit, 3=UAC Mute, 4=UAC Volume
 static volatile uint32_t g_uvcFramesSent = 0;
 static volatile uint32_t g_uvcTxPackets = 0;
 static uint8_t g_uvcFid = 0;
@@ -132,8 +149,8 @@ static void uacFillNextPacket(uint8_t *dst, uint32_t len) {
         int16_t *samples = (int16_t *)dst;
         uint32_t count = len / 2U;
         for (uint32_t i = 0; i < count; i++) {
-            samples[i] = kSine1kHz[g_uacTonePhase & 0x0FU];
-            g_uacTonePhase++;
+            samples[i] = kSine1kHz[g_uacTonePhase];
+            g_uacTonePhase = (g_uacTonePhase + 1U) % 48U;
         }
         return;
     }
@@ -202,6 +219,14 @@ uint8_t usbd_uvc_is_frame_busy(void) { return g_uvcFrameBusy; }
 uint8_t usbd_uac_is_streaming(void) { return g_uacStreaming; }
 void usbd_uac_set_test_tone(uint8_t enable) { g_uacTestTone = enable ? 1U : 0U; }
 uint8_t usbd_uac_get_test_tone(void) { return g_uacTestTone; }
+
+bool usbd_uac_poll_gain_change(uint8_t *out_mute, int16_t *out_vol_db_q8) {
+    if (!g_uacGainDirty) return false;
+    g_uacGainDirty = 0;
+    if (out_mute)      *out_mute      = g_uacMute;
+    if (out_vol_db_q8) *out_vol_db_q8 = g_uacVolQ8;
+    return true;
+}
 
 void usbd_uvc_uac_get_stats(
     uint8_t *usb_status,
@@ -374,10 +399,10 @@ static u8 g_compFsConfigDesc[COMP_CFG_DESC_LEN] __attribute__((aligned(32))) = {
     0x09, USB_DESC_TYPE_INTERFACE,
     0x02, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
 
-    // 15. CS-AC Interface Header (9) -> wTotalLength = 30
+    // 15. CS-AC Interface Header (9) -> wTotalLength = 9 + 12 + 9 + 9 = 39 (0x27)
     0x09, 0x24, 0x01,
     0x00, 0x01, // bcdADC = 1.00
-    0x1E, 0x00, // wTotalLength = 30
+    0x27, 0x00, // wTotalLength = 39
     0x01,       // bInCollection = 1
     0x03,       // baInterfaceNr(1) = 3 (Interface 3!)
 
@@ -390,12 +415,21 @@ static u8 g_compFsConfigDesc[COMP_CFG_DESC_LEN] __attribute__((aligned(32))) = {
     0x00, 0x00,
     0x00, 0x00,
 
-    // 17. CS-AC Output Terminal: USB Streaming (9)
+    // 17. CS-AC Feature Unit: Mute + Volume Gain Control (9)
+    0x09, 0x24, 0x06,
+    UAC_FU_ID,  // bUnitID = 5
+    0x03,       // bSourceID = 3 (from Input Terminal 3)
+    0x01,       // bControlSize = 1 byte
+    0x03,       // bmaControls(0) Master: bit0=Mute, bit1=Volume
+    0x00,       // bmaControls(1) Ch1
+    0x00,       // iFeature
+
+    // 18. CS-AC Output Terminal: USB Streaming (9)
     0x09, 0x24, 0x03,
     0x04,       // bTerminalID = 4
     0x01, 0x01, // USB Streaming (0x0101)
     0x00,
-    0x03,       // bSourceID = 3
+    UAC_FU_ID,  // bSourceID = 5 (from Feature Unit 5)
     0x00,
 
     // 18. Interface 3, Alt 0: Audio Streaming Idle (9)
@@ -578,10 +612,42 @@ static u8 compSetup(usb_dev_t *dev, usb_setup_req_t *req) {
     }
 
     if (reqType == USB_REQ_TYPE_CLASS) {
+        u8 entityId = (u8)((req->wIndex >> 8) & 0xFFU);
+
+        // UAC Audio Control (Interface 2, Feature Unit 5) Mute / Volume 控制
+        if (intf == 2U && entityId == UAC_FU_ID) {
+            if (cs == UAC_FU_MUTE_CONTROL) {
+                if (req->bRequest == UVC_SET_CUR) {
+                    g_ep0Pending = 3U;
+                    usbd_ep0_receive(dev, dev->ctrl_buf, 1U);
+                    return 0;
+                }
+                if (req->bRequest == UVC_GET_CUR) {
+                    dev->ctrl_buf[0] = g_uacMute;
+                    usbd_ep0_transmit(dev, dev->ctrl_buf, 1U);
+                    return 0;
+                }
+            } else if (cs == UAC_FU_VOLUME_CONTROL) {
+                if (req->bRequest == UVC_SET_CUR) {
+                    g_ep0Pending = 4U;
+                    usbd_ep0_receive(dev, dev->ctrl_buf, 2U);
+                    return 0;
+                }
+                int16_t val = g_uacVolQ8;
+                if (req->bRequest == UVC_GET_MIN)      val = UAC_VOL_MIN_Q8;
+                else if (req->bRequest == UVC_GET_MAX) val = UAC_VOL_MAX_Q8;
+                else if (req->bRequest == UVC_GET_RES) val = UAC_VOL_RES_Q8;
+                dev->ctrl_buf[0] = (u8)(val & 0xFF);
+                dev->ctrl_buf[1] = (u8)((val >> 8) & 0xFF);
+                usbd_ep0_transmit(dev, dev->ctrl_buf, 2U);
+                return 0;
+            }
+        }
+
         // UVC Video Streaming (Interface 1) Probe / Commit 控制
         if (intf == 1U && (cs == UVC_VS_PROBE_CONTROL || cs == UVC_VS_COMMIT_CONTROL)) {
             if (req->bRequest == UVC_SET_CUR) {
-                g_uvcEp0Pending = cs;
+                g_ep0Pending = cs;
                 u16 len = req->wLength > 64U ? 64U : req->wLength;
                 usbd_ep0_receive(dev, dev->ctrl_buf, len);
                 return 0;
@@ -622,13 +688,23 @@ static u8 compSetup(usb_dev_t *dev, usb_setup_req_t *req) {
 }
 
 static u8 compEp0DataOut(usb_dev_t *dev) {
-    (void)dev;
-    if (g_uvcEp0Pending == UVC_VS_COMMIT_CONTROL) {
+    if (g_ep0Pending == UVC_VS_COMMIT_CONTROL) {
         // 主機完成 VS_COMMIT_CONTROL -> 啟動 Bulk UVC 影像串流！
         g_uvcFrameBusy = 0;
         g_uvcStreaming = 1;
+    } else if (g_ep0Pending == 3U && dev) {
+        // 主機設定 UAC Mute
+        g_uacMute = dev->ctrl_buf[0] ? 1U : 0U;
+        g_uacGainDirty = 1;
+    } else if (g_ep0Pending == 4U && dev) {
+        // 主機設定 UAC Volume (1/256 dB, 0 ~ +40 dB)
+        int16_t v = (int16_t)((uint16_t)dev->ctrl_buf[0] | ((uint16_t)dev->ctrl_buf[1] << 8));
+        if (v < UAC_VOL_MIN_Q8) v = UAC_VOL_MIN_Q8;
+        if (v > UAC_VOL_MAX_Q8) v = UAC_VOL_MAX_Q8;
+        g_uacVolQ8 = v;
+        g_uacGainDirty = 1;
     }
-    g_uvcEp0Pending = 0;
+    g_ep0Pending = 0;
     return 0;
 }
 
@@ -693,8 +769,8 @@ bool usbd_uvc_uac_begin(void) {
     // UVC Bulk Endpoint 位於 offset 136，wMaxPacketSize 在 offset 140..141
     g_compHsConfigDesc[140] = USB_LOW_BYTE(UVC_HS_MPS);
     g_compHsConfigDesc[141] = USB_HIGH_BYTE(UVC_HS_MPS);
-    // UAC ISOC Endpoint 位於 offset 226，bInterval 在 offset 232
-    g_compHsConfigDesc[232] = 0x04U;
+    // UAC ISOC Endpoint 位於 offset 235，bInterval 在 offset 241
+    g_compHsConfigDesc[241] = 0x04U;
 
     usbd_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
