@@ -14,6 +14,7 @@ extern "C" {
 
 extern bool isApMode;
 extern bool sdCardReady;
+extern bool mp4Initialized;
 extern bool recordingEnabled;
 extern DeviceConfig deviceCfg;
 extern String apSsid;
@@ -152,18 +153,24 @@ static String wifiBandPrefLabel(uint8_t b) {
 }
 
 static void sendRedirect(WiFiClient &client, const String &location) {
-    client.print("HTTP/1.1 303 See Other\r\n");
-    client.print("Location: " + location + "\r\n");
-    client.print("Connection: close\r\n\r\n");
+    String hdr = "HTTP/1.1 303 See Other\r\n"
+                 "Location: " + location + "\r\n"
+                 "Cache-Control: no-store\r\n"
+                 "Content-Length: 0\r\n"
+                 "Connection: close\r\n\r\n";
+    client.write((const uint8_t *)hdr.c_str(), hdr.length());
     client.flush();
-    delay(20);
+    delay(25);
 }
 
 static void sendHtmlResponse(WiFiClient &client, const String &html) {
-    client.print("HTTP/1.1 200 OK\r\n");
-    client.print("Content-Type: text/html; charset=utf-8\r\n");
-    client.print("Content-Length: " + String(html.length()) + "\r\n");
-    client.print("Connection: close\r\n\r\n");
+    String hdr = "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/html; charset=utf-8\r\n"
+                 "Content-Disposition: inline\r\n"
+                 "Cache-Control: no-store\r\n"
+                 "Content-Length: " + String(html.length()) + "\r\n"
+                 "Connection: close\r\n\r\n";
+    client.write((const uint8_t *)hdr.c_str(), hdr.length());
 
     const uint8_t *ptr = (const uint8_t *)html.c_str();
     size_t remaining = html.length();
@@ -276,16 +283,17 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
             html += " ｜ " + htmlEscape(audioQualityLabel(deviceCfg.audioQuality));
         }
         html += "</span></div>";
-        html += "<div class='kv'><b>SD 卡錄影</b><span>" + String((sdCardReady && mp4.getRecordingState()) ? "錄影中（分段循環 MP4）" : (sdCardReady ? "已暫停" : "未就緒（請確認 FAT32 SD 卡）")) + "</span></div>";
+        html += "<div class='kv'><b>SD 卡錄影</b><span>" + String((mp4Initialized && mp4.getRecordingState()) ? "錄影中（分段循環 MP4，每段 5 分鐘）" : (mp4Initialized ? "已暫停" : (sdCardReady ? "已關閉（純 RTSP 順暢模式，可在下方開啟）" : "未就緒（請確認 FAT32 SD 卡）"))) + "</span></div>";
         html += "<div class='row'>";
-        html += "<button class='btn-gray' type='button' onclick=\"navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('rtsp').textContent);alert('已複製 RTSP 網址');\">複製 RTSP 網址</button>";
+        html += "<button class='btn-gray' type='button' onclick=\"copyEl('rtsp',this)\">複製 RTSP 網址</button>";
+        html += "<button class='btn-gray' type='button' onclick=\"copyEl('iina',this)\">複製 IINA 指令</button>";
         html += "<a class='btn btn-gray' href='/'>重新整理狀態</a>";
-        if (sdCardReady) {
+        if (mp4Initialized) {
             html += "<form method='POST' action='/record/toggle' style='margin:0'><button class='" + String(recordingEnabled ? "btn-amber" : "btn-green") + "' type='submit'>" + String(recordingEnabled ? "暫停 SD 錄影" : "開始 SD 錄影") + "</button></form>";
         }
         html += "<form method='POST' action='/reboot' style='margin:0' onsubmit=\"return confirm('確定要重新啟動 AMB82-MINI 嗎？');\"><button class='btn-gray' type='submit'>重新啟動</button></form>";
         html += "</div>";
-        html += "<div class='hint'>IINA 播放指令：<code>/Applications/IINA.app/Contents/MacOS/iina-cli --mpv-profile=low-latency --mpv-rtsp-transport=tcp " + htmlEscape(rtspMdns) + "</code></div>";
+        html += "<div class='hint'>IINA 播放指令（UDP 穩定模式）：<code id='iina'>/Applications/IINA.app/Contents/MacOS/iina-cli --mpv-rtsp-transport=udp " + htmlEscape(rtspMdns) + "</code></div>";
     } else {
         html += "<div class='kv'><b>裝置 IP</b><span><code>" + String(ipStr) + "</code></span></div>";
         html += "<div class='hint'>請在下方輸入 Wi-Fi 帳號與密碼並儲存，開發板會自動重開機並連上指定 Wi-Fi，之後可直接以 <code>http://" + htmlEscape(mdnsHost) + "</code> 與 <code>rtsp://" + htmlEscape(mdnsHost) + ":554</code> 連線。</div>";
@@ -324,6 +332,12 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
     html += "</select></div>";
 
     html += "</div>";
+
+    html += "<label for='sdrec'>開機自動 SD 卡循環錄影（純看即時串流建議關閉以獲得最佳流暢度）</label>";
+    html += "<select id='sdrec' name='sdrec'>";
+    appendSelectOption(html, 0, deviceCfg.sdRecordEnable, "關閉（純 RTSP 即時串流最順暢，推薦）");
+    appendSelectOption(html, 1, deviceCfg.sdRecordEnable, "開啟（同時錄影至 FAT32 SD 卡，每段 5 分鐘）");
+    html += "</select>";
 
     html += "<label for='host'>mDNS 裝置名稱（將成為 <code>http://&lt;名稱&gt;.local</code> 與 <code>rtsp://&lt;名稱&gt;.local:554</code>）</label>";
     html += "<input id='host' name='host' type='text' value='" + htmlEscape(String(deviceCfg.hostname)) + "' placeholder='amb82'>";
@@ -430,7 +444,16 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
     html += "<div class='hint'>提示：格式化會先暫停錄影、將記憶卡格式化為 FAT32，完成後自動重新啟動並啟用錄影。</div>";
     html += "</div>";
 
-    html += "</div></body></html>";
+    html += "</div><script>"
+            "function copyEl(id,btn){"
+            "var el=document.getElementById(id);if(!el)return;"
+            "var t=el.textContent;"
+            "function ok(){var o=btn.textContent;btn.textContent='已複製 ✓';setTimeout(function(){btn.textContent=o;},1500);}"
+            "if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok).catch(fb);}else{fb();}"
+            "function fb(){var a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.focus();a.select();"
+            "try{if(document.execCommand('copy'))ok();else prompt('請手動複製：',t);}catch(e){prompt('請手動複製：',t);}document.body.removeChild(a);}"
+            "}"
+            "</script></body></html>";
 
     sendHtmlResponse(client, html);
 }
@@ -590,6 +613,9 @@ static void handleWebClient() {
             int mboost = getFormParam(body, "mboost").toInt();
             if (mboost >= AMIC_BOOST_0DB && mboost <= AMIC_BOOST_40DB) deviceCfg.micBoost = (uint8_t)mboost;
         }
+        if (hasFormParam(body, "sdrec")) {
+            deviceCfg.sdRecordEnable = (getFormParam(body, "sdrec").toInt() != 0) ? 1 : 0;
+        }
         String newHost = String(deviceCfg.hostname);
         if (hasFormParam(body, "host")) {
             newHost = sanitizeHostname(getFormParam(body, "host"));
@@ -672,8 +698,8 @@ static void handleWebClient() {
         sendRedirect(client, "/?msg=" + urlEncode(resultMsg));
     } else if (method == "POST" && path == "/record/toggle") {
         String resultMsg;
-        if (!sdCardReady) {
-            resultMsg = "尚未偵測到 FAT32 SD 卡，無法啟動錄影。";
+        if (!mp4Initialized) {
+            resultMsg = "目前未啟用 SD 卡錄影，請先在串流設定中開啟「開機自動 SD 卡循環錄影」並重啟。";
         } else {
             recordingEnabled = !recordingEnabled;
             if (recordingEnabled) {
@@ -688,18 +714,20 @@ static void handleWebClient() {
     } else if (method == "POST" && path == "/sd/format") {
         String fmtMsg;
         bool ok = formatSDCardFAT32(fmtMsg);
-        sendHtmlMessage(
-            client,
-            ok ? "SD 卡格式化完成，正在重啟" : "SD 卡格式化失敗",
-            fmtMsg,
-            ok ? String("/") : String("")
-        );
-        client.stop();
         if (ok) {
+            sendHtmlMessage(
+                client,
+                "SD 卡格式化完成，正在重啟",
+                fmtMsg,
+                "/"
+            );
+            client.stop();
             delay(1500);
             sys_reset();
+            return;
+        } else {
+            sendRedirect(client, "/?msg=" + urlEncode(fmtMsg));
         }
-        return;
     } else if (method == "POST" && path == "/reboot") {
         sendHtmlMessage(client, "正在重新啟動", "開發板將於 2 秒後重新啟動。", "/");
         client.stop();

@@ -52,8 +52,8 @@ extern struct netif xnetif[NET_IF_NUM];
 #define VIDEO_CHANNEL         0
 #define AUDIO_MIC_TYPE        USE_AUDIO_AMIC   // AMB82-MINI 板載類比麥克風
 
-#define RECORD_SEGMENT_SECS   60               // 每個 MP4 分段長度（秒）
-#define RECORD_BATCH_COUNT    60               // 每批次段數（60段 × 60秒 = 1小時換新時間戳）
+#define RECORD_SEGMENT_SECS   300              // 每個 MP4 分段長度（300秒 = 5分鐘，減少切檔延遲）
+#define RECORD_BATCH_COUNT    12               // 每批次段數（12段 × 5分鐘 = 1小時換新時間戳）
 #define NTP_SERVER            "tw.pool.ntp.org"
 #define NTP_TIMEZONE_OFFSET   28800            // UTC+8（台灣時間）
 
@@ -67,6 +67,7 @@ extern struct netif xnetif[NET_IF_NUM];
 
 bool isApMode = false;
 bool sdCardReady = false;
+bool mp4Initialized = false;
 bool recordingEnabled = false;
 DeviceConfig deviceCfg;
 String apSsid = AP_SSID;
@@ -198,7 +199,7 @@ void startRecordingBatch() {
 bool formatSDCardFAT32(String &outMessage) {
     Serial.println("[SD卡] 準備格式化為 FAT32...");
 
-    if (sdCardReady && mp4.getRecordingState()) {
+    if (mp4Initialized && mp4.getRecordingState()) {
         recordingEnabled = false;
         mp4.end();
         delay(500);
@@ -292,7 +293,7 @@ void printStatus() {
         Serial.print("  SD 卡狀態  : ");
         Serial.println(sdCardReady ? "已就緒 (FAT32)" : "未偵測到或非 FAT32（可透過管理網頁格式化）");
         Serial.print("  錄影狀態   : ");
-        Serial.println((sdCardReady && mp4.getRecordingState()) ? "錄影中" : "待機");
+        Serial.println((mp4Initialized && mp4.getRecordingState()) ? "錄影中" : (deviceCfg.sdRecordEnable ? "待機" : "已關閉（純 RTSP 順暢模式）"));
     }
     Serial.println("  指令提示   : [s] 狀態  [r] 開關錄影  [l] SD檔案  [w] 清除Wi-Fi進配網");
     Serial.println("=========================================");
@@ -497,6 +498,7 @@ void startRtspMode() {
 
     mdns.begin(String(deviceCfg.hostname), WiFi.localIP());
     webServer.begin();
+    timeClient.begin();
     Serial.println("[啟動] 迷你管理網頁伺服器已啟動 (Port 80)");
 
     bool enableVideo = (deviceCfg.streamMode != STREAM_MODE_AUDIO_ONLY);
@@ -507,7 +509,6 @@ void startRtspMode() {
         applyVideoQuality(configV, deviceCfg.videoQuality);
         Camera.configVideoChannel(VIDEO_CHANNEL, configV);
         Camera.videoInit();
-        rtsp.configVideo(configV);
     }
 
     if (enableAudio) {
@@ -515,14 +516,22 @@ void startRtspMode() {
         applyAudioQuality(configA, deviceCfg.audioQuality);
         audio.configAudio(configA);
         audio.setAMicBoost(getAMicBoostEnum(deviceCfg.micBoost));
-        audio.configMicAGC(1, 6);
         audio.begin();
-        audio.setMicGain(100);
 
         aac.configAudio(configA);
         aac.begin();
-        rtsp.configAudio(configA, CODEC_AAC);
+    }
 
+    if (enableVideo) {
+        rtsp.configVideo(configV);
+    }
+    if (enableAudio) {
+        rtsp.configAudio(configA, CODEC_AAC);
+    }
+    rtsp.begin();
+    Serial.println("[啟動] RTSP 串流伺服器已啟動 (Port 554)");
+
+    if (enableAudio) {
         pAudioStreamer = new StreamIO(1, 1);
         pAudioStreamer->registerInput(audio);
         pAudioStreamer->registerOutput(aac);
@@ -531,26 +540,30 @@ void startRtspMode() {
         }
     }
 
-    rtsp.begin();
-    Serial.println("[啟動] RTSP 串流伺服器已啟動 (Port 554)");
-
-    // 偵測 MicroSD 卡（FAT32）
+    // 偵測 MicroSD 卡（FAT32），僅在「SD 卡錄影設定為開啟」時才掛載 MP4 管線
+    mp4Initialized = false;
     if (fs.begin()) {
         sdCardReady = true;
-        recordingEnabled = true;
-        Serial.println("[SD卡] 偵測成功，啟用分段循環錄影。");
+        if (deviceCfg.sdRecordEnable) {
+            recordingEnabled = true;
+            mp4Initialized = true;
+            Serial.println("[SD卡] 偵測成功，啟用分段循環錄影（每段 300 秒）。");
 
-        if (enableVideo) mp4.configVideo(configV);
-        if (enableAudio) mp4.configAudio(configA, CODEC_AAC);
-        mp4.setRecordingDuration(RECORD_SEGMENT_SECS);
-        mp4.setRecordingFileCount(RECORD_BATCH_COUNT);
-        mp4.setLoopRecording(1);
-        if (enableVideo && enableAudio) {
-            mp4.setRecordingDataType(STORAGE_ALL);
-        } else if (enableVideo) {
-            mp4.setRecordingDataType(STORAGE_VIDEO);
+            if (enableVideo) mp4.configVideo(configV);
+            if (enableAudio) mp4.configAudio(configA, CODEC_AAC);
+            mp4.setRecordingDuration(RECORD_SEGMENT_SECS);
+            mp4.setRecordingFileCount(RECORD_BATCH_COUNT);
+            mp4.setLoopRecording(1);
+            if (enableVideo && enableAudio) {
+                mp4.setRecordingDataType(STORAGE_ALL);
+            } else if (enableVideo) {
+                mp4.setRecordingDataType(STORAGE_VIDEO);
+            } else {
+                mp4.setRecordingDataType(STORAGE_AUDIO);
+            }
         } else {
-            mp4.setRecordingDataType(STORAGE_AUDIO);
+            recordingEnabled = false;
+            Serial.println("[SD卡] 已掛載（可供網頁存取／格式化）；目前為純 RTSP 順暢模式，不啟動錄影。");
         }
     } else {
         sdCardReady = false;
@@ -558,9 +571,9 @@ void startRtspMode() {
         Serial.println("[警告] 無法掛載 MicroSD 卡，自動切換為純 RTSP 模式（可從網頁格式化 SD 卡）。");
     }
 
-    // 建立主串流管線（同時支援 RTSP + SD 卡錄影）
+    // 建立單一編碼主串流管線（純 RTSP 模式使用最輕量 StreamIO(2, 1)，無 SD 寫入負擔）
     if (enableVideo && enableAudio) {
-        if (sdCardReady) {
+        if (mp4Initialized) {
             pMainStreamer = new StreamIO(2, 2);
             pMainStreamer->registerInput1(Camera.getStream(VIDEO_CHANNEL));
             pMainStreamer->registerInput2(aac);
@@ -573,7 +586,7 @@ void startRtspMode() {
             pMainStreamer->registerOutput(rtsp);
         }
     } else {
-        if (sdCardReady) {
+        if (mp4Initialized) {
             pMainStreamer = new StreamIO(1, 2);
             if (enableVideo) {
                 pMainStreamer->registerInput(Camera.getStream(VIDEO_CHANNEL));
@@ -600,7 +613,7 @@ void startRtspMode() {
     if (enableVideo) {
         Camera.channelBegin(VIDEO_CHANNEL);
     }
-    if (sdCardReady && recordingEnabled) {
+    if (mp4Initialized && recordingEnabled) {
         startRecordingBatch();
     }
 
@@ -657,7 +670,7 @@ void loop() {
         unsigned long now = millis();
         if (now - lastStatusCheckMs >= 2000) {
             lastStatusCheckMs = now;
-            if (sdCardReady && recordingEnabled && mp4.getRecordingState() == 0) {
+            if (mp4Initialized && recordingEnabled && mp4.getRecordingState() == 0) {
                 Serial.println("[錄影] 目前批次完成，自動啟動下一批循環錄影...");
                 startRecordingBatch();
             }
@@ -671,8 +684,8 @@ void loop() {
         } else if (cmd == 'r' || cmd == 'R') {
             if (isApMode) {
                 Serial.println("[提示] 目前為 AP 配網模式，請先透過網頁設定家用 Wi-Fi。");
-            } else if (!sdCardReady) {
-                Serial.println("[錄影] 尚未偵測到 FAT32 MicroSD 卡，可透過管理網頁進行格式化。");
+            } else if (!mp4Initialized) {
+                Serial.println("[錄影] 目前未啟用 SD 卡錄影（請先確認已插 FAT32 卡，並在網頁開啟「SD 卡循環錄影」）。");
             } else {
                 recordingEnabled = !recordingEnabled;
                 if (recordingEnabled) {

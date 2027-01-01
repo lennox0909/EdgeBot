@@ -7,9 +7,9 @@
 * **RTSP 影像＋聲音串流**（`rtsp://amb82.local:554`）：
   * 串流模式：**影音同步（影像＋聲音）** / **只有影像** / **只有聲音**
   * 影像畫質（H.264）：**1080P 高畫質 (3M)** / **1080P 標準 (2M)** / **720P 流暢 (1.5M)** / **720P 省頻寬 (15fps/1M)** / **480P 低頻寬 (15fps/512K)**
-  * 音訊品質（AAC，板載類比麥克風 `USE_AUDIO_AMIC`）：**16 kHz / 8 kHz**，類比增益 **+0 / +20 / +30（預設）/ +40 dB** + AGC 自動增益
-* **MicroSD 卡循環錄影與管理**：
-  * 偵測到 FAT32 記憶卡自動同步分段循環錄影（每段 60 秒 MP4，NTP 台灣時間命名）；未插卡自動降級為純 RTSP。
+  * 音訊品質（AAC，板載類比麥克風 `USE_AUDIO_AMIC`）：**16 kHz / 8 kHz**，類比增益 **+0 / +20 / +30（預設）/ +40 dB**
+* **MicroSD 卡循環錄影與管理（可於網頁開關，存入 Flash）**：
+  * 預設為**純 RTSP 順暢模式**（關閉自動錄影、不掛載 MP4 寫入管線以確保即時畫面流暢）；有需要時可在網頁一鍵開啟「SD 卡自動循環錄影」（每段 300 秒 / 5 分鐘 MP4，NTP 台灣時間命名）。
   * 網頁控制台可直接檢視剩餘容量、開始／暫停錄影、下載或刪除錄影檔，以及**一鍵格式化記憶卡為 FAT32**。
 * **mDNS 零設定伺服器**（獨立 FreeRTOS 背景 Task）：
   * 控制台：**`http://amb82.local`**（可在網頁自訂裝置名稱）
@@ -46,14 +46,13 @@ arduino-cli monitor -p /dev/cu.usbserial-xxxx -c baudrate=115200,dtr=off,rts=off
 1. **首次配網**：用手機或電腦連上 Wi-Fi 熱點 **`AMB82-Setup`**（密碼 `12345678`）→ 瀏覽器打開 **`http://192.168.1.1`** → 掃描或輸入家用 Wi-Fi 並儲存重啟。
 2. **開啟控制台**：切換回同一個家用 Wi-Fi，打開 **`http://amb82.local`** 即可隨時修改串流模式、畫質、音質、麥克風增益、mDNS 名稱與 Wi-Fi 設定。
 3. **播放 RTSP 影音串流**：
-   * **macOS IINA（低延遲 TCP 模式）**：
+   * **macOS IINA（UDP 穩定模式，強烈建議使用 `udp` 且不加 `low-latency` 以保留緩衝）**：
      ```bash
      /Applications/IINA.app/Contents/MacOS/iina-cli \
-       --mpv-profile=low-latency \
-       --mpv-rtsp-transport=tcp \
+       --mpv-rtsp-transport=udp \
        rtsp://amb82.local:554
      ```
-   * **VLC**：按 `⌘ + N` → 輸入 `rtsp://amb82.local:554` → 開啟。
+   * **VLC**：按 `⌘ + N` → 輸入 `rtsp://amb82.local:554` → 開啟（預設即為 UDP）。
 
 ## 序列埠互動指令（`115200` baud）
 
@@ -78,4 +77,30 @@ arduino-cli monitor -p /dev/cu.usbserial-xxxx -c baudrate=115200,dtr=off,rts=off
    * **解法**：移除開機同步校時，改為僅在偵測到 FAT32 SD 卡並建立錄影批次檔名時才呼叫 `timeClient.update()`。
 5. **控制台 HTML 頁面截斷或內容重複錯位（`DOCTYPE` → `OCTYPE`）**：
    * 連續小塊 `client.print()` 後立刻 `client.stop()` 會截斷後半段 `<select>` 選項；此外 `realtek:AmebaPro2` 的 `WiFiClient::write(buf, len)` 回傳的是成功布林值 `1` 而非實際位元組數 `len`。
-   * **解法**：`sendDashboard()` 改先組好完整 HTML、送出精確 `Content-Length`，分塊傳送時固定推進 `ptr += chunk; remaining -= chunk;`，送完後呼叫 `client.flush()` 再關閉連線。
+   * **解法**：`sendDashboard()` 改先組好完整 HTML、送出精確 `Content-Length` 與 `Content-Disposition: inline`（單封包送出 Header，避免表單送出被瀏覽器誤判成檔案下載），分塊傳送時固定推進 `ptr += chunk; remaining -= chunk;`，送完後呼叫 `client.flush()` 再關閉連線。
+6. **開啟 RTSP 串流幾秒後當機（`[RTP Err][H264] RTP send fail` → `queue.c:781` → `== NS Dump ==`）**：
+   * `realtek:AmebaPro2@4.1.0` 底層 `lib_rtsp2` 在使用 **RTSP over TCP**（例如 IINA 的 `--mpv-rtsp-transport=tcp`）時，一旦發生傳送失敗就會在斷線清理期間觸發 FreeRTOS `queue.c:781` 斷言崩潰（`== NS Dump ==`）。
+   * **解法**：播放器務必使用 **UDP 傳輸**（IINA 加上 `--mpv-rtsp-transport=udp`，VLC 預設即為 UDP），實測 `rtp started (UDP)` 可長時間穩定播放不中斷；同時移除 `audio.configMicAGC`、補回非阻塞 `timeClient.begin()` 並將 mDNS Task Stack 擴增至 2048 words。
+
+## MicroSD 記憶卡格式說明（FAT32 / MBR）
+
+### 1. 讀取與錄影：必須為 FAT32（MBR）
+* AmebaPro2 內建的 FatFS 預設僅支援 **FAT32**，無法讀取 **exFAT**（64GB 以上記憶卡出廠預設）、**APFS**、**NTFS** 或 **ext4**。
+* 非 FAT32 的記憶卡插上後，開機掛載會失敗、無法讀取檔案也無法錄影（系統會自動降級為純 RTSP 模式）。
+
+### 2. 網頁「一鍵格式化」的適用範圍
+* 底層 `AmebaFatFS::begin()` 在掛載非 FAT32 記憶卡失敗時會一併卸載底層 SD 磁碟機（`"0:/"`），因此：
+  * **原本已是 FAT32 的卡**：可直接在 `http://amb82.local` 點擊「格式化記憶卡為 FAT32」快速清空重格。
+  * **原本是 exFAT / APFS / NTFS 的卡（或全新 64GB+ 大卡）**：請先在電腦上格式化成 **FAT32（MBR）** 一次，插回開發板後即可正常讀寫與在網頁一鍵重格。
+
+### 3. 在 macOS 將記憶卡格式化為 FAT32（含 64GB / 128GB）
+* **32GB 以下**：打開「磁碟工具程式」→ 選取記憶卡（外層裝置）→ **清除** → 格式選 **`MS-DOS (FAT)`**、架構選 **`主開機紀錄 (MBR)`**。
+* **64GB 以上**（磁碟工具程式有時不提供 FAT32 選項，可用終端機執行）：
+  ```bash
+  # 1. 插卡後確認外接記憶卡的磁碟代號（例如 /dev/disk4，務必確認別選錯系統碟！）
+  diskutil list external
+
+  # 2. 將該記憶卡格式化為 FAT32 (MBR)（將 disk4 換成實際代號）
+  diskutil eraseDisk FAT32 AMB82 MBRFormat /dev/disk4
+  ```
+  完成退出後插進 AMB82-MINI 背面卡槽、按一下 **Reset 鍵** 即可自動開始循環錄影。

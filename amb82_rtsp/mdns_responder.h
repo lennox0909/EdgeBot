@@ -84,7 +84,7 @@ public:
         _lastAnnounceMs = millis();
 
         _running = true;
-        xTaskCreate(mdnsTaskEntry, "amb82_mdns", 1024, this, tskIDLE_PRIORITY + 1, &_taskHandle);
+        xTaskCreate(mdnsTaskEntry, "amb82_mdns", 2048, this, tskIDLE_PRIORITY + 1, &_taskHandle);
 
         Serial.print("[mDNS] 已於背景 Task 啟動：http://");
         Serial.print(_host);
@@ -113,25 +113,24 @@ public:
             sendAnnouncement();
         }
 
-        uint8_t rxBuf[512];
         struct sockaddr_in srcAddr;
         socklen_t srcLen = sizeof(srcAddr);
-        int len = lwip_recvfrom(_sock, rxBuf, sizeof(rxBuf), MSG_DONTWAIT, (struct sockaddr *)&srcAddr, &srcLen);
+        int len = lwip_recvfrom(_sock, _rxBuf, sizeof(_rxBuf), MSG_DONTWAIT, (struct sockaddr *)&srcAddr, &srcLen);
         if (len < 12) return;
 
-        uint16_t flags = ((uint16_t)rxBuf[2] << 8) | rxBuf[3];
+        uint16_t flags = ((uint16_t)_rxBuf[2] << 8) | _rxBuf[3];
         if ((flags & 0x8000) != 0) return;
 
-        uint16_t qdcount = ((uint16_t)rxBuf[4] << 8) | rxBuf[5];
+        uint16_t qdcount = ((uint16_t)_rxBuf[4] << 8) | _rxBuf[5];
         if (qdcount == 0 || qdcount > 16) return;
 
         int offset = 12;
         String targetFull = _host + ".local";
         for (uint16_t q = 0; q < qdcount; q++) {
             String qname;
-            if (!parseDnsName(rxBuf, len, offset, qname)) return;
+            if (!parseDnsName(_rxBuf, len, offset, qname)) return;
             if (offset + 4 > len) return;
-            uint16_t qtype = ((uint16_t)rxBuf[offset] << 8) | rxBuf[offset + 1];
+            uint16_t qtype = ((uint16_t)_rxBuf[offset] << 8) | _rxBuf[offset + 1];
             offset += 4;
 
             qname.toLowerCase();
@@ -149,6 +148,8 @@ private:
     unsigned long _lastAnnounceMs;
     TaskHandle_t _taskHandle;
     volatile bool _running;
+    uint8_t _rxBuf[512];
+    uint8_t _pkt[256];
 
     static void mdnsTaskEntry(void *param) {
         SimpleMDNSResponder *self = (SimpleMDNSResponder *)param;
@@ -191,34 +192,33 @@ private:
     void sendAnnouncement() {
         if (_sock < 0) return;
 
-        uint8_t pkt[256];
         int p = 0;
 
-        pkt[p++] = 0x00; pkt[p++] = 0x00;
-        pkt[p++] = 0x84; pkt[p++] = 0x00;
-        pkt[p++] = 0x00; pkt[p++] = 0x00;
-        pkt[p++] = 0x00; pkt[p++] = 0x01;
-        pkt[p++] = 0x00; pkt[p++] = 0x00;
-        pkt[p++] = 0x00; pkt[p++] = 0x00;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x00;
+        _pkt[p++] = 0x84; _pkt[p++] = 0x00;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x00;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x01;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x00;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x00;
 
         uint8_t hlen = (uint8_t)_host.length();
         if (hlen == 0 || hlen > 63) return;
-        pkt[p++] = hlen;
-        memcpy(&pkt[p], _host.c_str(), hlen);
+        _pkt[p++] = hlen;
+        memcpy(&_pkt[p], _host.c_str(), hlen);
         p += hlen;
-        pkt[p++] = 5;
-        memcpy(&pkt[p], "local", 5);
+        _pkt[p++] = 5;
+        memcpy(&_pkt[p], "local", 5);
         p += 5;
-        pkt[p++] = 0x00;
+        _pkt[p++] = 0x00;
 
-        pkt[p++] = 0x00; pkt[p++] = 0x01;
-        pkt[p++] = 0x80; pkt[p++] = 0x01;
-        pkt[p++] = 0x00; pkt[p++] = 0x00; pkt[p++] = 0x00; pkt[p++] = 0x78;
-        pkt[p++] = 0x00; pkt[p++] = 0x04;
-        pkt[p++] = _ip[0];
-        pkt[p++] = _ip[1];
-        pkt[p++] = _ip[2];
-        pkt[p++] = _ip[3];
+        _pkt[p++] = 0x00; _pkt[p++] = 0x01;
+        _pkt[p++] = 0x80; _pkt[p++] = 0x01;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x00; _pkt[p++] = 0x00; _pkt[p++] = 0x78;
+        _pkt[p++] = 0x00; _pkt[p++] = 0x04;
+        _pkt[p++] = _ip[0];
+        _pkt[p++] = _ip[1];
+        _pkt[p++] = _ip[2];
+        _pkt[p++] = _ip[3];
 
         struct sockaddr_in dst;
         memset(&dst, 0, sizeof(dst));
@@ -226,7 +226,7 @@ private:
         dst.sin_port = htons(5353);
         dst.sin_addr.s_addr = inet_addr("224.0.0.251");
 
-        lwip_sendto(_sock, pkt, p, 0, (struct sockaddr *)&dst, sizeof(dst));
+        lwip_sendto(_sock, _pkt, p, 0, (struct sockaddr *)&dst, sizeof(dst));
     }
 };
 
