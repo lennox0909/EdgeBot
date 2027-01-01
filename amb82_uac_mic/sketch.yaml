@@ -1,0 +1,3 @@
+default_fqbn: realtek:AmebaPro2:Ameba_AMB82-MINI:02_UploadBaudrate=1M,09_Ard_logs=DisableAllLogs
+default_port_config:
+  baudrate: "115200"
