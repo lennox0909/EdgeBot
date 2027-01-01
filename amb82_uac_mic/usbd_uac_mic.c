@@ -3,20 +3,34 @@
 #include "usbd.h"
 
 // ================= UAC 1.0 規格參數 =================
-// 16 kHz / 16-bit / Mono PCM -> 每 1 ms 傳送 16 samples * 2 bytes = 32 bytes
-#define UAC_SAMPLE_RATE        16000U
+// 48 kHz / 16-bit / Mono PCM -> 每 1 ms 傳送 48 samples * 2 bytes = 96 bytes
+#define UAC_SAMPLE_RATE        48000U
 #define UAC_CHANNELS           1U
 #define UAC_BYTES_PER_SAMPLE   2U
-#define UAC_PACKET_BYTES       (UAC_SAMPLE_RATE / 1000U * UAC_CHANNELS * UAC_BYTES_PER_SAMPLE)  // 32 bytes
+#define UAC_PACKET_BYTES       (UAC_SAMPLE_RATE / 1000U * UAC_CHANNELS * UAC_BYTES_PER_SAMPLE)  // 96 bytes
 #define UAC_ISOC_IN_EP         0x83U   // Realtek AmebaPro2 Periodical TX (ISOC IN) = EP3
-#define UAC_ISOC_MPS           64U
+#define UAC_ISOC_MPS           128U
 
 #define UAC_VID                0x0BDAU // Realtek
-#define UAC_PID                0x8735U // AMB82-MINI Custom UAC Microphone
+#define UAC_PID                0x873AU // AMB82-MINI 48kHz UAC Microphone (Gain Control)
 
-#define UAC_CFG_DESC_LEN       100U
-#define UAC_RING_SIZE          8192U   // 2 的次方，約 256 ms 緩衝（16kHz 16-bit Mono）
+#define UAC_CFG_DESC_LEN       109U
+#define UAC_RING_SIZE          16384U  // 2 的次方，約 170 ms 緩衝（48kHz 16-bit Mono）
 #define UAC_RING_MASK          (UAC_RING_SIZE - 1U)
+
+// UAC Feature Unit (Entity 5): 0 dB ~ +40 dB (1/256 dB 單位)
+#define UAC_FU_ID              0x05U
+#define UAC_FU_MUTE_CONTROL    0x01U
+#define UAC_FU_VOLUME_CONTROL  0x02U
+#define UAC_SET_CUR            0x01U
+#define UAC_GET_CUR            0x81U
+#define UAC_GET_MIN            0x82U
+#define UAC_GET_MAX            0x83U
+#define UAC_GET_RES            0x84U
+#define UAC_VOL_MIN_Q8         ((int16_t)0x0000)  //   0 dB
+#define UAC_VOL_MAX_Q8         ((int16_t)0x2800)  // +40 dB (40 * 256)
+#define UAC_VOL_RES_Q8         ((int16_t)0x0100)  //   1 dB (256)
+#define UAC_VOL_DEF_Q8         ((int16_t)0x1E00)  // +30 dB (30 * 256)
 // ====================================================
 
 static volatile uint32_t g_uacRingHead = 0;
@@ -25,6 +39,10 @@ static uint8_t g_uacRingBuf[UAC_RING_SIZE];
 
 static volatile uint8_t g_uacStreaming = 0;
 static volatile uint8_t g_uacTestTone = 0;
+static volatile uint8_t g_uacMute = 0;
+static volatile int16_t g_uacVolQ8 = UAC_VOL_DEF_Q8;
+static volatile uint8_t g_uacGainDirty = 0;
+static volatile uint8_t g_uacEp0Pending = 0; // 3 = Mute, 4 = Volume
 static volatile uint32_t g_uacTxPackets = 0;
 static volatile uint32_t g_uacUnderruns = 0;
 static volatile uint32_t g_uacMicBytes = 0;
@@ -37,12 +55,16 @@ static uint32_t g_uacTonePhase = 0;
 static usb_dev_t *g_uacDev = NULL;
 
 // 32-byte DMA cacheline 對齊之傳送緩衝區
-static uint8_t g_uacTxBuf[64] __attribute__((aligned(32)));
+static uint8_t g_uacTxBuf[128] __attribute__((aligned(32)));
 
-// 1 kHz 測試正弦波查表（16kHz 取樣下每週期剛好 16 個樣本）
-static const int16_t kSine1kHz[16] = {
-    0, 6270, 11585, 15137, 16384, 15137, 11585, 6270,
-    0, -6270, -11585, -15137, -16384, -15137, -11585, -6270
+// 48 kHz 取樣下的 1 kHz 測試正弦波查表（每週期 48 個樣本）
+static const int16_t kSine1kHz[48] = {
+    0, 2139, 4240, 6270, 8192, 9974, 11585, 12998,
+    14189, 15137, 15826, 16244, 16384, 16244, 15826, 15137,
+    14189, 12998, 11585, 9974, 8192, 6270, 4240, 2139,
+    0, -2139, -4240, -6270, -8192, -9974, -11585, -12998,
+    -14189, -15137, -15826, -16244, -16384, -16244, -15826, -15137,
+    -14189, -12998, -11585, -9974, -8192, -6270, -4240, -2139
 };
 
 static inline uint32_t uacRingAvailable(void) {
@@ -85,6 +107,14 @@ uint8_t usbd_uac_get_test_tone(void) {
     return g_uacTestTone;
 }
 
+bool usbd_uac_poll_gain_change(uint8_t *out_mute, int16_t *out_vol_db_q8) {
+    if (!g_uacGainDirty) return false;
+    g_uacGainDirty = 0;
+    if (out_mute)      *out_mute      = g_uacMute;
+    if (out_vol_db_q8) *out_vol_db_q8 = g_uacVolQ8;
+    return true;
+}
+
 void usbd_uac_get_stats(uint32_t *tx_packets, uint32_t *mic_bytes, uint32_t *underruns) {
     if (tx_packets) *tx_packets = g_uacTxPackets;
     if (mic_bytes)  *mic_bytes  = g_uacMicBytes;
@@ -104,8 +134,8 @@ static void uacFillNextPacket(uint8_t *dst, uint32_t len) {
         int16_t *samples = (int16_t *)dst;
         uint32_t count = len / 2U;
         for (uint32_t i = 0; i < count; i++) {
-            samples[i] = kSine1kHz[g_uacTonePhase & 0x0FU];
-            g_uacTonePhase++;
+            samples[i] = kSine1kHz[g_uacTonePhase];
+            g_uacTonePhase = (g_uacTonePhase + 1U) % 48U;
         }
         return;
     }
@@ -167,10 +197,10 @@ static u8 g_uacHsConfigDesc[UAC_CFG_DESC_LEN] __attribute__((aligned(32))) = {
     0x09, USB_DESC_TYPE_INTERFACE,
     0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
 
-    // Class-Specific AC Interface Header Descriptor (9)
+    // Class-Specific AC Interface Header Descriptor (9) -> wTotalLength = 39 (0x27)
     0x09, 0x24, 0x01,
     0x00, 0x01,
-    0x1E, 0x00,
+    0x27, 0x00,
     0x01, 0x01,
 
     // Input Terminal Descriptor: Microphone (12)
@@ -182,12 +212,21 @@ static u8 g_uacHsConfigDesc[UAC_CFG_DESC_LEN] __attribute__((aligned(32))) = {
     0x00, 0x00,
     0x00, 0x00,
 
+    // Feature Unit Descriptor: Mute + Volume Gain Control (9)
+    0x09, 0x24, 0x06,
+    UAC_FU_ID,  // bUnitID = 5
+    0x01,       // bSourceID = 1 (from Input Terminal 1)
+    0x01,       // bControlSize = 1 byte
+    0x03,       // bmaControls(0) Master: bit0=Mute, bit1=Volume
+    0x00,       // bmaControls(1) Ch1
+    0x00,       // iFeature
+
     // Output Terminal Descriptor: USB Streaming (9)
     0x09, 0x24, 0x03,
     0x02,
     0x01, 0x01,
     0x00,
-    0x01,
+    UAC_FU_ID,  // bSourceID = 5 (from Feature Unit 5)
     0x00,
 
     // Interface 1, Alt 0: Audio Streaming Idle (9)
@@ -359,6 +398,40 @@ static u8 uacSetup(usb_dev_t *dev, usb_setup_req_t *req) {
     }
 
     if ((req->bmRequestType & USB_REQ_TYPE_MASK) == USB_REQ_TYPE_CLASS) {
+        u8 intf     = (u8)(req->wIndex & 0xFFU);
+        u8 entityId = (u8)((req->wIndex >> 8) & 0xFFU);
+        u8 cs       = (u8)((req->wValue >> 8) & 0xFFU);
+
+        // UAC Audio Control (Interface 0, Feature Unit 5) Mute / Volume 控制
+        if (intf == 0U && entityId == UAC_FU_ID) {
+            if (cs == UAC_FU_MUTE_CONTROL) {
+                if (req->bRequest == UAC_SET_CUR) {
+                    g_uacEp0Pending = 3U;
+                    usbd_ep0_receive(dev, dev->ctrl_buf, 1U);
+                    return 0;
+                }
+                if (req->bRequest == UAC_GET_CUR) {
+                    dev->ctrl_buf[0] = g_uacMute;
+                    usbd_ep0_transmit(dev, dev->ctrl_buf, 1U);
+                    return 0;
+                }
+            } else if (cs == UAC_FU_VOLUME_CONTROL) {
+                if (req->bRequest == UAC_SET_CUR) {
+                    g_uacEp0Pending = 4U;
+                    usbd_ep0_receive(dev, dev->ctrl_buf, 2U);
+                    return 0;
+                }
+                int16_t val = g_uacVolQ8;
+                if (req->bRequest == UAC_GET_MIN)      val = UAC_VOL_MIN_Q8;
+                else if (req->bRequest == UAC_GET_MAX) val = UAC_VOL_MAX_Q8;
+                else if (req->bRequest == UAC_GET_RES) val = UAC_VOL_RES_Q8;
+                dev->ctrl_buf[0] = (u8)(val & 0xFF);
+                dev->ctrl_buf[1] = (u8)((val >> 8) & 0xFF);
+                usbd_ep0_transmit(dev, dev->ctrl_buf, 2U);
+                return 0;
+            }
+        }
+
         if (req->bmRequestType & USB_D2H) {
             u16 len = req->wLength > 64U ? 64U : req->wLength;
             memset(dev->ctrl_buf, 0, len);
@@ -370,6 +443,21 @@ static u8 uacSetup(usb_dev_t *dev, usb_setup_req_t *req) {
         return 0;
     }
 
+    return 0;
+}
+
+static u8 uacEp0DataOut(usb_dev_t *dev) {
+    if (g_uacEp0Pending == 3U && dev) {
+        g_uacMute = dev->ctrl_buf[0] ? 1U : 0U;
+        g_uacGainDirty = 1;
+    } else if (g_uacEp0Pending == 4U && dev) {
+        int16_t v = (int16_t)((uint16_t)dev->ctrl_buf[0] | ((uint16_t)dev->ctrl_buf[1] << 8));
+        if (v < UAC_VOL_MIN_Q8) v = UAC_VOL_MIN_Q8;
+        if (v > UAC_VOL_MAX_Q8) v = UAC_VOL_MAX_Q8;
+        g_uacVolQ8 = v;
+        g_uacGainDirty = 1;
+    }
+    g_uacEp0Pending = 0;
     return 0;
 }
 
@@ -414,14 +502,15 @@ static usbd_class_driver_t g_uacDriver = {
     .resume               = NULL,
     .set_alt              = uacSetAlt,
     .ep0_data_in          = NULL,
-    .ep0_data_out         = NULL,
+    .ep0_data_out         = uacEp0DataOut,
     .ep_data_in           = uacEpDataIn,
     .ep_data_out          = NULL
 };
 
 bool usbd_uac_mic_begin(void) {
     memcpy(g_uacFsConfigDesc, g_uacHsConfigDesc, UAC_CFG_DESC_LEN);
-    g_uacFsConfigDesc[90] = 0x01U;
+    // Standard Audio Endpoint Descriptor 位於 offset 93，其 bInterval 在 offset 99
+    g_uacFsConfigDesc[99] = 0x01U;
 
     usbd_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
