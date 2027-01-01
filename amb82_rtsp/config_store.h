@@ -4,7 +4,8 @@
 #include <Arduino.h>
 #include <FlashMemory.h>
 
-#define AMB82_CONFIG_MAGIC      0xA82B0001UL
+#define AMB82_CONFIG_MAGIC_V1   0xA82B0001UL
+#define AMB82_CONFIG_MAGIC_V2   0xA82B0002UL
 #define AMB82_CONFIG_FLASH_SIZE 0x1000  // 4KB sector
 
 // 串流模式
@@ -29,7 +30,12 @@
 #define AMIC_BOOST_30DB         2  // +30 dB（預設推薦）
 #define AMIC_BOOST_40DB         3  // +40 dB（遠距高靈敏）
 
-struct DeviceConfig {
+// Wi-Fi 頻段偏好
+#define WIFI_BAND_AUTO          0  // 自動雙頻（2.4G / 5G）
+#define WIFI_BAND_2G            1  // 優先／指定 2.4GHz（穿透力佳、省電）
+#define WIFI_BAND_5G            2  // 優先／指定 5GHz（高頻寬、抗干擾）
+
+struct DeviceConfigV1 {
     uint32_t magic;
     char ssid[64];
     char pass[64];
@@ -41,23 +47,43 @@ struct DeviceConfig {
     uint32_t checksum;
 };
 
+struct DeviceConfig {
+    uint32_t magic;
+    char ssid[64];
+    char pass[64];
+    char hostname[32];
+    uint8_t streamMode;
+    uint8_t videoQuality;
+    uint8_t audioQuality;
+    uint8_t micBoost;
+    uint8_t wifiBand;
+    uint32_t checksum;
+};
+
 static void setDefaultDeviceConfig(DeviceConfig &cfg) {
     memset(&cfg, 0, sizeof(cfg));
-    cfg.magic = AMB82_CONFIG_MAGIC;
+    cfg.magic = AMB82_CONFIG_MAGIC_V2;
     strncpy(cfg.hostname, "amb82", sizeof(cfg.hostname) - 1);
     cfg.streamMode = STREAM_MODE_AV;
     cfg.videoQuality = VIDEO_QUAL_1080P_STD;
     cfg.audioQuality = AUDIO_QUAL_16KHZ;
     cfg.micBoost = AMIC_BOOST_30DB;
+    cfg.wifiBand = WIFI_BAND_AUTO;
 }
 
-static uint32_t calcDeviceConfigChecksum(const DeviceConfig &cfg) {
+static uint32_t calcChecksumV1(const DeviceConfigV1 &cfg) {
     uint32_t sum = 0x5A82C3D1UL ^ cfg.magic;
     const uint8_t *raw = (const uint8_t *)&cfg;
+    size_t len = offsetof(DeviceConfigV1, checksum);
+    for (size_t i = 0; i < len; i++) sum = (sum * 31U) + raw[i];
+    return sum;
+}
+
+static uint32_t calcChecksumV2(const DeviceConfig &cfg) {
+    uint32_t sum = 0x82A5C3D2UL ^ cfg.magic;
+    const uint8_t *raw = (const uint8_t *)&cfg;
     size_t len = offsetof(DeviceConfig, checksum);
-    for (size_t i = 0; i < len; i++) {
-        sum = (sum * 31U) + raw[i];
-    }
+    for (size_t i = 0; i < len; i++) sum = (sum * 31U) + raw[i];
     return sum;
 }
 
@@ -80,6 +106,7 @@ static void clampDeviceConfig(DeviceConfig &cfg) {
     if (cfg.videoQuality > VIDEO_QUAL_480P_ECO) cfg.videoQuality = VIDEO_QUAL_1080P_STD;
     if (cfg.audioQuality > AUDIO_QUAL_8KHZ) cfg.audioQuality = AUDIO_QUAL_16KHZ;
     if (cfg.micBoost > AMIC_BOOST_40DB) cfg.micBoost = AMIC_BOOST_30DB;
+    if (cfg.wifiBand > WIFI_BAND_5G) cfg.wifiBand = WIFI_BAND_AUTO;
     if (strlen(cfg.hostname) == 0) strncpy(cfg.hostname, "amb82", sizeof(cfg.hostname) - 1);
 }
 
@@ -89,34 +116,60 @@ static bool loadDeviceConfig(DeviceConfig &outCfg) {
     FlashMemory.begin(FLASH_MEMORY_APP_BASE, AMB82_CONFIG_FLASH_SIZE);
     FlashMemory.read();
 
-    DeviceConfig tmp;
-    memcpy(&tmp, FlashMemory.buf, sizeof(tmp));
+    uint32_t magic = 0;
+    memcpy(&magic, FlashMemory.buf, sizeof(magic));
+
+    if (magic == AMB82_CONFIG_MAGIC_V2) {
+        DeviceConfig tmp;
+        memcpy(&tmp, FlashMemory.buf, sizeof(tmp));
+        FlashMemory.end();
+
+        tmp.ssid[sizeof(tmp.ssid) - 1] = '\0';
+        tmp.pass[sizeof(tmp.pass) - 1] = '\0';
+        tmp.hostname[sizeof(tmp.hostname) - 1] = '\0';
+        if (tmp.checksum == calcChecksumV2(tmp)) {
+            clampDeviceConfig(tmp);
+            outCfg = tmp;
+            return true;
+        }
+        return false;
+    }
+
+    if (magic == AMB82_CONFIG_MAGIC_V1) {
+        DeviceConfigV1 oldCfg;
+        memcpy(&oldCfg, FlashMemory.buf, sizeof(oldCfg));
+        FlashMemory.end();
+
+        oldCfg.ssid[sizeof(oldCfg.ssid) - 1] = '\0';
+        oldCfg.pass[sizeof(oldCfg.pass) - 1] = '\0';
+        oldCfg.hostname[sizeof(oldCfg.hostname) - 1] = '\0';
+        if (oldCfg.checksum == calcChecksumV1(oldCfg)) {
+            strncpy(outCfg.ssid, oldCfg.ssid, sizeof(outCfg.ssid) - 1);
+            strncpy(outCfg.pass, oldCfg.pass, sizeof(outCfg.pass) - 1);
+            strncpy(outCfg.hostname, oldCfg.hostname, sizeof(outCfg.hostname) - 1);
+            outCfg.streamMode = oldCfg.streamMode;
+            outCfg.videoQuality = oldCfg.videoQuality;
+            outCfg.audioQuality = oldCfg.audioQuality;
+            outCfg.micBoost = oldCfg.micBoost;
+            clampDeviceConfig(outCfg);
+            return true;
+        }
+        return false;
+    }
+
     FlashMemory.end();
-
-    if (tmp.magic != AMB82_CONFIG_MAGIC) {
-        return false;
-    }
-    tmp.ssid[sizeof(tmp.ssid) - 1] = '\0';
-    tmp.pass[sizeof(tmp.pass) - 1] = '\0';
-    tmp.hostname[sizeof(tmp.hostname) - 1] = '\0';
-    if (tmp.checksum != calcDeviceConfigChecksum(tmp)) {
-        return false;
-    }
-
-    clampDeviceConfig(tmp);
-    outCfg = tmp;
-    return true;
+    return false;
 }
 
 static void saveDeviceConfig(DeviceConfig &cfg) {
-    cfg.magic = AMB82_CONFIG_MAGIC;
+    cfg.magic = AMB82_CONFIG_MAGIC_V2;
     cfg.ssid[sizeof(cfg.ssid) - 1] = '\0';
     cfg.pass[sizeof(cfg.pass) - 1] = '\0';
     String cleanHost = sanitizeHostname(String(cfg.hostname));
     memset(cfg.hostname, 0, sizeof(cfg.hostname));
     strncpy(cfg.hostname, cleanHost.c_str(), sizeof(cfg.hostname) - 1);
     clampDeviceConfig(cfg);
-    cfg.checksum = calcDeviceConfigChecksum(cfg);
+    cfg.checksum = calcChecksumV2(cfg);
 
     FlashMemory.begin(FLASH_MEMORY_APP_BASE, AMB82_CONFIG_FLASH_SIZE);
     memset(FlashMemory.buf, 0xFF, AMB82_CONFIG_FLASH_SIZE);

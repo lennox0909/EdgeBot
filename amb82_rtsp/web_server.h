@@ -23,6 +23,7 @@ extern RTSP rtsp;
 
 extern void startRecordingBatch();
 extern bool formatSDCardFAT32(String &outMessage);
+extern String getCurrentWiFiBandInfo();
 
 static WiFiServer webServer(80, TCP_MODE, NON_BLOCKING_MODE);
 
@@ -144,6 +145,12 @@ static String audioQualityLabel(uint8_t q) {
     return (q == AUDIO_QUAL_8KHZ) ? "8 kHz（省頻寬通話品質）" : "16 kHz（清晰人聲）";
 }
 
+static String wifiBandPrefLabel(uint8_t b) {
+    if (b == WIFI_BAND_2G) return "指定 2.4GHz（穿透力佳）";
+    if (b == WIFI_BAND_5G) return "指定 5GHz（高頻寬抗干擾）";
+    return "自動雙頻（2.4G / 5G）";
+}
+
 static void sendRedirect(WiFiClient &client, const String &location) {
     client.print("HTTP/1.1 303 See Other\r\n");
     client.print("Location: " + location + "\r\n");
@@ -256,7 +263,7 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
     html += "<div class='card'><h2>系統與即時 RTSP 狀態</h2>";
     html += "<div class='kv'><b>目前模式</b><span>" + String(isApMode ? "AP 配網熱點 (" + apSsid + ")" : "已連線家用 Wi-Fi") + "</span></div>";
     if (!isApMode) {
-        html += "<div class='kv'><b>Wi-Fi SSID</b><span>" + htmlEscape(String(deviceCfg.ssid)) + "</span></div>";
+        html += "<div class='kv'><b>Wi-Fi 連線</b><span>" + htmlEscape(String(deviceCfg.ssid)) + " ｜ " + htmlEscape(getCurrentWiFiBandInfo()) + "（偏好：" + htmlEscape(wifiBandPrefLabel(deviceCfg.wifiBand)) + "）</span></div>";
         html += "<div class='kv'><b>mDNS 控制台</b><span><code>http://" + htmlEscape(mdnsHost) + "</code> （IP: <code>" + String(ipStr) + "</code>）</span></div>";
         String rtspMdns = "rtsp://" + mdnsHost + ":" + String(rtsp.getPort());
         String rtspIp = "rtsp://" + String(ipStr) + ":" + String(rtsp.getPort());
@@ -330,7 +337,13 @@ static void sendDashboard(WiFiClient &client, const String &flashMsg, bool doWif
     html += "<label for='ssid'>Wi-Fi 名稱 (SSID，支援 2.4GHz / 5GHz)</label>";
     html += "<input id='ssid' name='ssid' type='text' required value='" + htmlEscape(String(deviceCfg.ssid)) + "' placeholder='請輸入 Wi-Fi 名稱'>";
     html += "<label for='pass'>Wi-Fi 密碼</label>";
-    html += "<input id='pass' name='pass' type='password' placeholder='請輸入 Wi-Fi 密碼（無密碼可留空）'>";
+    html += "<input id='pass' name='pass' type='password' placeholder='若只換頻段且沿用原密碼可留空'>";
+    html += "<label for='band'>連線頻段偏好（雙頻合一路由器如 Deco Mesh 可指定 2.4G 或 5G）</label>";
+    html += "<select id='band' name='band'>";
+    appendSelectOption(html, WIFI_BAND_AUTO, deviceCfg.wifiBand, "自動雙頻（由系統挑選最佳訊號）");
+    appendSelectOption(html, WIFI_BAND_5G, deviceCfg.wifiBand, "指定 5GHz（高頻寬、1080P 串流較穩）");
+    appendSelectOption(html, WIFI_BAND_2G, deviceCfg.wifiBand, "指定 2.4GHz（穿牆能力較佳、距離較遠）");
+    html += "</select>";
     html += "<div class='row'>";
     html += "<button class='btn-green' type='submit'>儲存並重啟連線</button>";
     html += "<a class='btn btn-gray' href='/?scan=1'>掃描附近 Wi-Fi</a>";
@@ -600,20 +613,29 @@ static void handleWebClient() {
     } else if (method == "POST" && path == "/wifi") {
         String newSsid = getFormParam(body, "ssid");
         String newPass = getFormParam(body, "pass");
+        int newBand = hasFormParam(body, "band") ? getFormParam(body, "band").toInt() : deviceCfg.wifiBand;
         newSsid.trim();
         if (newSsid.length() == 0) {
             sendHtmlMessage(client, "設定失敗", "Wi-Fi 名稱 (SSID) 不能為空。");
         } else {
+            bool sameSsid = (newSsid == String(deviceCfg.ssid));
             memset(deviceCfg.ssid, 0, sizeof(deviceCfg.ssid));
-            memset(deviceCfg.pass, 0, sizeof(deviceCfg.pass));
             strncpy(deviceCfg.ssid, newSsid.c_str(), sizeof(deviceCfg.ssid) - 1);
-            strncpy(deviceCfg.pass, newPass.c_str(), sizeof(deviceCfg.pass) - 1);
+            // 若只切換頻段且密碼留空，保留原本儲存的密碼；若換新 SSID 則更新密碼
+            if (newPass.length() > 0 || !sameSsid) {
+                memset(deviceCfg.pass, 0, sizeof(deviceCfg.pass));
+                strncpy(deviceCfg.pass, newPass.c_str(), sizeof(deviceCfg.pass) - 1);
+            }
+            if (newBand >= WIFI_BAND_AUTO && newBand <= WIFI_BAND_5G) {
+                deviceCfg.wifiBand = (uint8_t)newBand;
+            }
             saveDeviceConfig(deviceCfg);
             String mdnsUrl = "http://" + String(deviceCfg.hostname) + ".local/";
             sendHtmlMessage(
                 client,
                 "Wi-Fi 已儲存，正在重開機",
-                "已將 Wi-Fi 設為「" + newSsid + "」。開發板將在 2 秒後重啟並連上該網路，請切換回同一個 Wi-Fi 後前往 " + mdnsUrl
+                "已將 Wi-Fi 設為「" + newSsid + "」（" + wifiBandPrefLabel(deviceCfg.wifiBand) + "）。開發板將在 2 秒後重啟並連上該網路，請確認連線後前往 " + mdnsUrl,
+                isApMode ? String("") : mdnsUrl
             );
             client.stop();
             delay(1500);

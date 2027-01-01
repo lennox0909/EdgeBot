@@ -34,6 +34,12 @@
 
 #include "arduino_secrets.h"
 #include "config_store.h"
+
+#include "wifi_conf.h"
+#include "lwip_netconf.h"
+#include "lwip/netif.h"
+extern struct netif xnetif[NET_IF_NUM];
+
 #include "mdns_responder.h"
 #include "web_server.h"
 
@@ -292,12 +298,146 @@ void printStatus() {
     Serial.println("=========================================");
 }
 
+String getCurrentWiFiBandInfo() {
+    uint8_t ch = 0;
+    int32_t rssi = WiFi.RSSI();
+    if (wifi_get_channel(&ch) == 0 && ch > 0) {
+        String band = (ch <= 14) ? "2.4GHz" : "5GHz";
+        return band + " (Ch " + String(ch) + ") ｜ " + String(rssi) + " dBm";
+    }
+    return "訊號 " + String(rssi) + " dBm";
+}
+
+struct BandScanTarget {
+    const char *ssid;
+    uint8_t targetBand;
+    bool found;
+    uint8_t bssid[6];
+    uint8_t channel;
+    int32_t bestRssi;
+    rtw_security_t security;
+};
+
+static BandScanTarget g_bandTarget;
+
+static rtw_result_t onBandScanDone(unsigned int scanned_AP_num, void *user_data) {
+    (void)user_data;
+    if (scanned_AP_num == 0) return RTW_SUCCESS;
+
+    unsigned int count = scanned_AP_num > 64 ? 64 : scanned_AP_num;
+    rtw_scan_result_t *list = (rtw_scan_result_t *)malloc(count * sizeof(rtw_scan_result_t));
+    if (!list) return RTW_ERROR;
+    memset(list, 0, count * sizeof(rtw_scan_result_t));
+
+    if (wifi_get_scan_records(&count, (char *)list) >= 0) {
+        size_t targetLen = strlen(g_bandTarget.ssid);
+        for (unsigned int i = 0; i < count; i++) {
+            rtw_scan_result_t *ap = &list[i];
+            if (ap->SSID.len != targetLen) continue;
+            if (memcmp(ap->SSID.val, g_bandTarget.ssid, targetLen) != 0) continue;
+
+            bool is2G = (ap->channel >= 1 && ap->channel <= 14);
+            bool is5G = (ap->channel >= 36);
+            if (g_bandTarget.targetBand == WIFI_BAND_2G && !is2G) continue;
+            if (g_bandTarget.targetBand == WIFI_BAND_5G && !is5G) continue;
+
+            if (!g_bandTarget.found || ap->signal_strength > g_bandTarget.bestRssi) {
+                g_bandTarget.found = true;
+                g_bandTarget.bestRssi = ap->signal_strength;
+                g_bandTarget.channel = ap->channel;
+                g_bandTarget.security = ap->security;
+                memcpy(g_bandTarget.bssid, ap->BSSID.octet, 6);
+            }
+        }
+    }
+
+    free(list);
+    return RTW_SUCCESS;
+}
+
+bool tryConnectSpecificBand(const char *ssid, const char *pass, uint8_t targetBand) {
+    // 先確保 Wi-Fi 驅動已初始化
+    WiFi.scanNetworks();
+
+    memset(&g_bandTarget, 0, sizeof(g_bandTarget));
+    g_bandTarget.ssid = ssid;
+    g_bandTarget.targetBand = targetBand;
+    g_bandTarget.bestRssi = -127;
+
+    rtw_scan_param_t sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.scan_user_callback = onBandScanDone;
+    if (wifi_scan_networks(&sp, 1) != RTW_SUCCESS) {
+        return false;
+    }
+
+    if (!g_bandTarget.found) {
+        Serial.println("[Wi-Fi] 指定頻段未掃描到目標 SSID，將改用自動雙頻連線。");
+        return false;
+    }
+
+    Serial.print("[Wi-Fi] 找到目標頻段節點 (Ch ");
+    Serial.print(g_bandTarget.channel);
+    Serial.print(", ");
+    Serial.print(g_bandTarget.bestRssi);
+    Serial.println(" dBm)，開始鎖頻連線...");
+
+    rtw_network_info_t net;
+    memset(&net, 0, sizeof(net));
+    size_t slen = strlen(ssid);
+    if (slen > 32) slen = 32;
+    memcpy(net.ssid.val, ssid, slen);
+    net.ssid.len = slen;
+    memcpy(net.bssid.octet, g_bandTarget.bssid, 6);
+    net.channel = g_bandTarget.channel;
+
+    unsigned char passBuf[65];
+    memset(passBuf, 0, sizeof(passBuf));
+    size_t plen = strlen(pass);
+    if (plen > 64) plen = 64;
+    if (plen > 0) {
+        memcpy(passBuf, pass, plen);
+        net.password = passBuf;
+        net.password_len = plen;
+        net.security_type = (g_bandTarget.security != RTW_SECURITY_OPEN) ? g_bandTarget.security : RTW_SECURITY_WPA2_AES_PSK;
+        net.key_id = 0;
+    } else {
+        net.security_type = RTW_SECURITY_OPEN;
+        net.key_id = -1;
+    }
+
+    if (wifi_connect(&net, 1) == RTW_SUCCESS) {
+        netif_set_hostname(&xnetif[0], deviceCfg.hostname);
+        if (LwIP_DHCP(0, DHCP_START) == DHCP_ADDRESS_ASSIGNED) {
+            digitalWrite(LED_B, HIGH);
+            Serial.print("[Wi-Fi] 鎖頻連線成功！IP: ");
+            Serial.print(WiFi.localIP());
+            Serial.print(" | ");
+            Serial.println(getCurrentWiFiBandInfo());
+            return true;
+        }
+        wifi_disconnect();
+    }
+
+    Serial.println("[Wi-Fi] 鎖頻連線失敗，將改用自動雙頻連線。");
+    return false;
+}
+
 bool tryConnectWiFi(const char *ssid, const char *pass) {
     if (strlen(ssid) == 0) return false;
 
     WiFi.setHostname(deviceCfg.hostname);
     Serial.print("[Wi-Fi] 嘗試連線至 ");
-    Serial.println(ssid);
+    Serial.print(ssid);
+    Serial.print("（偏好：");
+    Serial.print(wifiBandPrefLabel(deviceCfg.wifiBand));
+    Serial.println("）");
+
+    if (deviceCfg.wifiBand == WIFI_BAND_2G || deviceCfg.wifiBand == WIFI_BAND_5G) {
+        if (tryConnectSpecificBand(ssid, pass, deviceCfg.wifiBand)) {
+            return true;
+        }
+    }
 
     char ssidBuf[64];
     char passBuf[64];
@@ -324,7 +464,9 @@ bool tryConnectWiFi(const char *ssid, const char *pass) {
     if (status == WL_CONNECTED) {
         digitalWrite(LED_B, HIGH);
         Serial.print("[Wi-Fi] 連線成功！IP: ");
-        Serial.println(WiFi.localIP());
+        Serial.print(WiFi.localIP());
+        Serial.print(" | ");
+        Serial.println(getCurrentWiFiBandInfo());
         return true;
     }
 
