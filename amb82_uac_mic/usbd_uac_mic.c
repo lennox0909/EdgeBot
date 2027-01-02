@@ -85,7 +85,8 @@ void usbd_uac_ring_write(const uint8_t *data, uint32_t len) {
     uint32_t freeSpace = (UAC_RING_SIZE - 1U) - used;
 
     if (len > freeSpace) {
-        g_uacRingTail = (tail + (len - freeSpace)) & UAC_RING_MASK;
+        // 單生產者不可修改 tail（由 USB ISR 擁有），緩衝滿時僅寫入剩餘空間避免競爭
+        len = freeSpace;
     }
 
     for (uint32_t i = 0; i < len; i++) {
@@ -370,13 +371,17 @@ static u8 uacSetAlt(usb_dev_t *dev, u8 interface, u8 alt) {
     g_uacDev = dev;
     if (interface == 1U) {
         if (alt == 1U) {
+            g_uacStreaming = 0;
+            usbd_ep_deinit(dev, UAC_ISOC_IN_EP);
             uacRingClear();
-            g_uacStreaming = 1;
+            g_uacSofMiss = 0;
             usbd_ep_init(dev, UAC_ISOC_IN_EP, USB_CH_EP_TYPE_ISOC, UAC_ISOC_MPS);
+            g_uacStreaming = 1;
             uacFillNextPacket(g_uacTxBuf, UAC_PACKET_BYTES);
             usbd_ep_transmit(dev, UAC_ISOC_IN_EP, g_uacTxBuf, UAC_PACKET_BYTES);
         } else {
             g_uacStreaming = 0;
+            g_uacSofMiss = 0;
             usbd_ep_deinit(dev, UAC_ISOC_IN_EP);
         }
     }
@@ -474,9 +479,11 @@ static u8 uacEpDataIn(usb_dev_t *dev, u8 ep_num) {
 static u8 uacSof(usb_dev_t *dev) {
     if (g_uacStreaming) {
         g_uacSofMiss++;
-        // 若超過 2 個 SOF 沒觸發 ep_data_in（例如 ISOC 偶奇幀錯過），自動補發保持串流不中斷
+        // 若超過 2 個 SOF 沒觸發 ep_data_in，先重置 EP3 清除卡住的 FIFO 再補發
         if (g_uacSofMiss >= 3U) {
             g_uacSofMiss = 0;
+            usbd_ep_deinit(dev, UAC_ISOC_IN_EP);
+            usbd_ep_init(dev, UAC_ISOC_IN_EP, USB_CH_EP_TYPE_ISOC, UAC_ISOC_MPS);
             uacFillNextPacket(g_uacTxBuf, UAC_PACKET_BYTES);
             usbd_ep_transmit(dev, UAC_ISOC_IN_EP, g_uacTxBuf, UAC_PACKET_BYTES);
         }
@@ -485,8 +492,19 @@ static u8 uacSof(usb_dev_t *dev) {
 }
 
 static u8 uacSuspend(usb_dev_t *dev) {
-    (void)dev;
     g_uacStreaming = 0;
+    g_uacSofMiss = 0;
+    g_uacEp0Pending = 0;
+    if (dev) {
+        usbd_ep_deinit(dev, UAC_ISOC_IN_EP);
+    }
+    return 0;
+}
+
+static u8 uacResume(usb_dev_t *dev) {
+    g_uacDev = dev;
+    g_uacSofMiss = 0;
+    g_uacEp0Pending = 0;
     return 0;
 }
 
@@ -499,7 +517,7 @@ static usbd_class_driver_t g_uacDriver = {
     .clear_feature        = NULL,
     .sof                  = uacSof,
     .suspend              = uacSuspend,
-    .resume               = NULL,
+    .resume               = uacResume,
     .set_alt              = uacSetAlt,
     .ep0_data_in          = NULL,
     .ep0_data_out         = uacEp0DataOut,
